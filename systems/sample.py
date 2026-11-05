@@ -4,25 +4,31 @@ import os
 import shutil
 import uuid
 
-from huggingface_hub import HfApi
-from machinable import Component
-from machinable.utils import load_file, save_file, random_str
-from pydantic import BaseModel, ConfigDict
-from livn.utils import ObjSpec, import_instance, P
-from livn.env.distributed import DistributedEnv
-from livn.decoding import GatherAndMerge, Slice
-from livn.types import Encoding
-from livn.env import Env
+import numpy as np
 from datasets import Dataset
 from datasets.arrow_writer import ArrowWriter
-import numpy as np
+from huggingface_hub import HfApi
+from machinable import Interface
+from machinable.config import Field as ConfigField
+from machinable.utils import load_file, save_file
+from pydantic import BaseModel, ConfigDict
+
+import livn
+from livn.conditions import Conditions
+from livn.decoding import GatherAndMerge, Slice
+from livn.env import Env
+from livn.env.distributed import DistributedEnv
+from livn.parallel import Layout
+from livn.run import Run
+from livn.types import Encoding
+from livn.utils import ObjSpec, P, import_instance
 
 
 class Raw(GatherAndMerge):
-    def __call__(self, env, it, tt, iv, vv, im, mp):
-        data = super().__call__(env, it, tt, iv, vv, im, mp)
+    def __call__(self, signal, env=None):
+        data = super().__call__(signal, env)
         if data is None:
-            return
+            return None
 
         env.clear()
 
@@ -43,72 +49,118 @@ class WithoutInput(Encoding):
         return None
 
 
-class Sample(Component):
+class Sample(Interface):
     class Config(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
-        duration: int = 31000
         samples: int | tuple[int, int] = 100
         noise: bool = True
 
-        system: str = "./systems/graphs/EI2"
+        system: str = "./systems/graphs/EI"
         model: ObjSpec = None
+        io: ObjSpec = None
+        selection: str | int | float | dict | None = None
+        selection_method: str = "first"
+        params: bool | dict = True
+        inputs: ObjSpec = None
         encoding: ObjSpec = "systems.sample.WithoutInput"
-        decoding: ObjSpec = "systems.sample.Raw"
+        decoding: ObjSpec = ("systems.sample.Raw", {"duration": 31000})
 
-        output_directory: str = "???"
+        output_directory: str | None = None
         nprocs_per_worker: int = 1
+
+        ranks: int = ConfigField(-1, identifying=False)
+        nodes: int | None = ConfigField(None, identifying=False)
 
     def model(self):
         return import_instance(self.config.model)
 
+    def output_directory(self) -> str:
+        return self.config.output_directory or self.local_directory("samples")
+
     def __call__(self):
-        env = DistributedEnv(
-            self.config.system,
-            model=self.model(),
-            subworld_size=self.config.nprocs_per_worker,
+        env = livn.make(
+            {
+                "system": self.config.system,
+                "model": self.model(),
+                "io": self.config.io,
+                "selection": self.config.selection,
+            },
+            cls=DistributedEnv,
+            method=self.config.selection_method,
+            layout=Layout(ranks_per_env=self.config.nprocs_per_worker),
         )
 
-        env.init()
         env.apply_model_defaults(noise=self.config.noise)
+        params = self.config.params
+        if params is True:
+            params = Env.stored_params(self.config.system) if self.config.noise else {}
+        if params:
+            env.set_params(dict(params), strict=True)
 
         if env.is_root():
-            encoding = import_instance(self.config.encoding)
-
-            decoding_spec = self.config.decoding
-            if isinstance(decoding_spec, str):
-                decoding_spec = (decoding_spec, {"duration": self.config.duration})
-            elif decoding_spec is not None:
-                decoding_spec = (
-                    decoding_spec[0],
-                    {"duration": self.config.duration, **decoding_spec[1]},
-                )
-            decoding = import_instance(decoding_spec)
-
-            batch_size = max(1, (P.size() - 1) // self.config.nprocs_per_worker)
-            num_batches = (self.config.samples + batch_size - 1) // batch_size
-
-            for batch_id in range(num_batches):
-                batch_start = batch_id * batch_size
-                batch_end = min(batch_start + batch_size, self.config.samples)
-
-                for i in range(batch_start, batch_end):
-                    env.submit_call(decoding, batch_start + i, encoding)
-
-                for _ in range(batch_start, batch_end):
-                    response = env.receive_response()
-                    # we assume that the reduction happens
-                    # through decoding on subworld root 0
-                    payload = response[0]
-
-                    save_file(
-                        [self.config.output_directory, random_str(8) + ".p"], payload
-                    )
+            self.collect(env)
 
         env.shutdown()
 
+    def collect(self, env) -> None:
+        directory = self.output_directory()
+        os.makedirs(directory, exist_ok=True)
+
+        design = import_instance(self.config.inputs)
+        encoding = import_instance(self.config.encoding)
+        decoding = import_instance(self.config.decoding)
+
+        samples = self.config.samples
+        count = samples if isinstance(samples, int) else sum(samples)
+        todo = [
+            index
+            for index in range(count)
+            if not os.path.isfile(os.path.join(directory, f"{index:05d}.p"))
+        ]
+        if not todo:
+            print(f"{directory} already holds every sample", flush=True)
+            return
+
+        in_flight = max(1, (P.size() - 1) // self.config.nprocs_per_worker)
+        pending: dict[int, tuple[int, object]] = {}
+
+        for index in todo:
+            if len(pending) >= in_flight:
+                self._receive(env, pending, directory)
+            inputs = index if design is None else design(index)
+            pending[env.submit_call(decoding, inputs, encoding)] = (index, inputs)
+
+        while pending:
+            self._receive(env, pending, directory)
+
+    @staticmethod
+    def _receive(env, pending: dict, directory: str) -> None:
+        task_id = next(iter(pending))
+        index, inputs = pending.pop(task_id)
+        response = env.receive_response(task_id)
+        if not response:
+            raise RuntimeError(f"sample {index} came back with no payload")
+
+        payload = response[0]
+        record = {
+            "index": index,
+            "inputs": inputs.as_json()
+            if hasattr(inputs, "as_json")
+            else json.dumps(inputs, default=str),
+        }
+        if isinstance(payload, dict):
+            record.update(payload)
+        else:
+            record["payload"] = payload
+
+        print(
+            save_file(os.path.join(directory, f"{index:05d}.p"), record),
+            flush=True,
+        )
+
     def count(self):
-        print(len(list(glob.glob(os.path.join(self.config.output_directory, "*.p")))))
+        print(len(list(glob.glob(os.path.join(self.output_directory(), "*.p")))))
 
     def merge(
         self,
@@ -132,16 +184,16 @@ class Sample(Component):
         writers = {}
         split_counts = {"train": 0, "test": 0}
 
-        env = Env(self.config.system, self.model())
+        env = Env(self.config.system, self.model(), import_instance(self.config.io))
 
         _meta_fs = None
         _meta_n_channels = None
 
         for i, file_path in enumerate(
-            sorted(glob.glob(os.path.join(self.config.output_directory, "*.p")))
+            sorted(glob.glob(os.path.join(self.output_directory(), "*.p")))
         ):
             fn = os.path.basename(file_path).replace(".p", "")
-            if len(fn) != 8:
+            if not fn.isdigit():
                 continue
 
             if isinstance(self.config.samples, int):
@@ -155,18 +207,20 @@ class Sample(Component):
             data = load_file(file_path)
 
             # remove warmup
+            recorded = (
+                Run(duration=float(data["duration"]))
+                .add_spikes(data["it"], data["tt"])
+                .add_voltage(data["iv"], data["vv"], dt=env.voltage_recording_dt)
+                .add_current(
+                    data["im"], data["mp"], dt=env.membrane_current_recording_dt
+                )
+            )
             it, tt, iv, vv, im, mp = Slice(start=warmup, stop=data["duration"])(
-                env,
-                it=data["it"],
-                tt=data["tt"],
-                iv=data["iv"],
-                vv=data["vv"],
-                im=data["im"],
-                mp=data["mp"],
+                recorded
             )
 
             cit, ctt = env.channel_recording(it, tt)
-            p = env.potential_recording(mp)
+            p = env.potential_recording(conditions=Conditions(membrane_currents_uA=mp))
 
             if _meta_fs is None and p is not None:
                 _meta_n_channels = int(p.shape[0])
@@ -183,6 +237,7 @@ class Sample(Component):
 
             result = {
                 "sample_id": fn,
+                "inputs": data.get("inputs", "null"),
                 "cit": cit_array,
                 "ctt": ctt_array,
                 "cp": p,
@@ -205,11 +260,11 @@ class Sample(Component):
 
             del data, result, it, tt, iv, vv, im, mp, cit, ctt, p
 
-        for split, writer in writers.items():
+        for writer in writers.values():
             writer.finalize()
             writer.close()
 
-        for split in writers.keys():
+        for split in writers:
             split_dir = train_dir if split == "train" else test_dir
             arrow_file = os.path.join(split_dir, "data-00000-of-00001.arrow")
 
@@ -231,9 +286,7 @@ class Sample(Component):
                 if os.path.exists(tmp_split_dir):
                     shutil.rmtree(tmp_split_dir, ignore_errors=True)
 
-        dataset_dict_json = {
-            "splits": {split: {"name": split} for split in writers.keys()}
-        }
+        dataset_dict_json = {"splits": {split: {"name": split} for split in writers}}
 
         with open(os.path.join(dest, "dataset_dict.json"), "w") as f:
             json.dump(dataset_dict_json, f)
@@ -242,7 +295,7 @@ class Sample(Component):
             conversion_metadata = {
                 "sampling_frequency": _meta_fs,
                 "num_channels": _meta_n_channels,
-                "warmup_ms": warmup,
+                "warmup": warmup,
                 "system": self.config.system,
             }
             with open(os.path.join(dest, "conversion_metadata.json"), "w") as f:
@@ -267,3 +320,11 @@ class Sample(Component):
             print(f"Successfully uploaded {dataset_base}")
         else:
             print(f"Directory {dataset_base} not found, skipping upload")
+
+    def on_write_meta_data(self):
+        return P.rank() == 0
+
+    def on_commit(self):
+        if P.rank() != 0:
+            return False
+        return None

@@ -1,23 +1,68 @@
 from __future__ import annotations
 
 import collections
+import copy
+import functools
 import importlib
+import inspect
 import json
 import os
+import pickle
 import shutil
 import sys
-from typing import TYPE_CHECKING, Any, Optional, Union
-import pickle
-
+import time
+from collections.abc import Mapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
     from mpi4py import MPI
+
     from livn.types import Array
 
 sentinel = object()
 
-ObjSpec = Union[tuple, list, str, None]
+ObjSpec = tuple | list | str | Mapping | None
+
+
+def _local_ranks() -> int:
+    """Best effort estimate of how many processes share this node."""
+    for name in (
+        "OMPI_COMM_WORLD_LOCAL_SIZE",  # Open MPI
+        "MV2_COMM_WORLD_LOCAL_SIZE",  # MVAPICH2
+        "MPI_LOCALNRANKS",  # MPICH / Hydra
+        "SLURM_NTASKS_PER_NODE",
+    ):
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        # SLURM_NTASKS_PER_NODE may be "4(x2)"
+        head = raw.split("(")[0].strip()
+        try:
+            found = int(head)
+        except ValueError:
+            continue
+        if found > 0:
+            return found
+
+    # use MPI only if it's already active to not cause any side-effects
+    mpi = sys.modules.get("mpi4py.MPI")
+    if mpi is not None:
+        try:
+            return max(1, int(mpi.COMM_WORLD.Get_size()))
+        except Exception:
+            pass
+    return 1
+
+
+def available_threads() -> int:
+    """This process's share of the cores (used for threads auto setting)."""
+    if hasattr(os, "sched_getaffinity"):
+        cores = len(os.sched_getaffinity(0))
+    else:  # macOS, Windows
+        cores = os.cpu_count() or 1
+    return max(1, cores // _local_ranks())
 
 
 def import_object_by_path(path):
@@ -29,7 +74,7 @@ def import_object_by_path(path):
     return getattr(module, obj_name)
 
 
-def resolve_instance(spec: "ObjSpec"):
+def resolve_instance(spec: ObjSpec):
     """Resolve an ObjSpec as follows:
 
         None                               -> None
@@ -39,6 +84,9 @@ def resolve_instance(spec: "ObjSpec"):
         ("pkg.Foo", {"a": 1}, {"a": 2})    -> Foo, {"a": 2}
         (("pkg.Foo", {"a": 1}), {"b": 2})  -> Foo, {"a": 1, "b": 2}
         (("pkg.Foo", {"a": 1}), {"a": 2})  -> Foo, {"a": 2}  (outer wins)
+        {"cls": "pkg.Foo", "a": 1}         -> Foo, {"a": 1}
+        {"cls": "pkg.Foo", "kwargs": {"a": 1}, "b": 2}
+                                           -> Foo, {"a": 1, "b": 2}
 
     Dicts are merged left-to-right so that the rightmost value of a key wins.
       The first element may itself be an ObjSpec in which case its kwargs
@@ -48,6 +96,14 @@ def resolve_instance(spec: "ObjSpec"):
         return None
     if isinstance(spec, str):
         return import_object_by_path(spec), {}
+    if isinstance(spec, Mapping):
+        document = dict(spec)
+        if "cls" not in document:
+            raise ValueError(f"'cls' missing: {spec!r}")
+        cls = import_object_by_path(document.pop("cls"))
+        kwargs = dict(document.pop("kwargs", None) or {})
+        kwargs.update(document)
+        return cls, kwargs
 
     head = spec[0]
     dicts = list(spec[1:])
@@ -65,7 +121,9 @@ def resolve_instance(spec: "ObjSpec"):
     return cls, merged
 
 
-def import_instance(spec: "ObjSpec"):
+def import_instance(spec):
+    if not isinstance(spec, ObjSpec):
+        return spec
     resolved = resolve_instance(spec)
     if resolved is None:
         return None
@@ -73,7 +131,26 @@ def import_instance(spec: "ObjSpec"):
     return cls(**kwargs)
 
 
-def lnp() -> "np":
+def class_path(obj) -> str:
+    """The shortest dotted path `import_object_by_path` resolves to `obj`'s class."""
+    cls = obj if isinstance(obj, type) else type(obj)
+    parts = cls.__module__.split(".")
+    for i in range(1, len(parts)):
+        package = sys.modules.get(".".join(parts[:i]))
+        if getattr(package, cls.__qualname__, None) is cls:
+            return f"{package.__name__}.{cls.__qualname__}"
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def with_fields(obj, **fields):
+    """A shallow copy of `obj` with `fields` replaced."""
+    new = copy.copy(obj)
+    for name, value in fields.items():
+        object.__setattr__(new, name, value)
+    return new
+
+
+def lnp() -> np:
     from livn.backend import backend
 
     if "ax" in backend():
@@ -82,6 +159,13 @@ def lnp() -> "np":
         import numpy as np
 
     return np
+
+
+def is_traced(*arrays) -> bool:
+    jax = sys.modules.get("jax")
+    if jax is None:
+        return False
+    return any(isinstance(array, jax.core.Tracer) for array in arrays)
 
 
 def merge_array(data):
@@ -160,7 +244,7 @@ def merge(*data):
 
 def reduce_sum(
     *data,
-    comm: Optional["MPI.Intracomm"] = None,
+    comm: MPI.Intracomm | None = None,
     root: int = 0,
     all: bool = False,
 ):
@@ -169,8 +253,9 @@ def reduce_sum(
     except ImportError:
         MPI = False
 
-    import numpy as _np
     import builtins as _builtins
+
+    import numpy as _np
 
     def _mpi_sum(buf):
         if comm.Get_size() == 1:
@@ -181,9 +266,8 @@ def reduce_sum(
         if all:
             comm.Allreduce(flat, recv_flat, op=MPI.SUM)
             return recv_flat.reshape(buf.shape)
-        else:
-            comm.Reduce(flat, recv_flat, op=MPI.SUM, root=root)
-            return recv_flat.reshape(buf.shape) if comm.Get_rank() == root else None
+        comm.Reduce(flat, recv_flat, op=MPI.SUM, root=root)
+        return recv_flat.reshape(buf.shape) if comm.Get_rank() == root else None
 
     results = []
     for d in data:
@@ -211,21 +295,15 @@ def reduce_sum(
                 # TODO: we should fall back on mpi4jax if available
                 sendbuf = _np.asarray(d)
             except Exception:
-                # conversion failed (e.g. jax array is not numpy)
-                if comm.Get_size() > 1:
-                    # "failing" with None
-                    reduced = None if not all else None
-                else:
-                    reduced = d
+                # conversion failed (e.g. jax array is not numpy);
+                # "fail" with None on more than one rank
+                reduced = None if comm.Get_size() > 1 else d
             else:
                 if isinstance(sendbuf, _np.ndarray) and sendbuf.dtype == _np.dtype("O"):
                     try:
                         local = _np.array(d, dtype=_np.float64)
                     except Exception:
-                        if comm.Get_size() > 1:
-                            reduced = None if not all else None
-                        else:
-                            reduced = d
+                        reduced = None if comm.Get_size() > 1 else d
                     else:
                         reduced = _mpi_sum(local)
                 else:
@@ -267,7 +345,7 @@ def decode_file(filepath: str, **kwargs):
 def load_file(
     filepath: str | list[str],
     default: Any = sentinel,
-    comm: Union["MPI.Intracomm", bool, None] = None,
+    comm: MPI.Intracomm | bool | None = None,
     **kwargs,
 ) -> Any:
     if not isinstance(filepath, str):
@@ -298,7 +376,7 @@ def load_file(
 
 class P:
     @staticmethod
-    def rank(comm: Optional["MPI.Intracomm"] = None) -> int:
+    def rank(comm: MPI.Intracomm | None = None) -> int:
         try:
             from mpi4py import MPI
 
@@ -310,7 +388,7 @@ class P:
             return 0
 
     @staticmethod
-    def size(comm: Optional["MPI.Intracomm"] = None) -> int:
+    def size(comm: MPI.Intracomm | None = None) -> int:
         try:
             from mpi4py import MPI
 
@@ -322,7 +400,27 @@ class P:
             return 1
 
     @staticmethod
-    def is_root(root: int = 0, comm: Optional["MPI.Intracomm"] = None):
+    def comm(comm: MPI.Intracomm | None = None):
+        if comm is not None:
+            return comm
+
+        try:
+            from mpi4py import MPI
+        except ImportError:
+            return None
+
+        return MPI.COMM_WORLD
+
+    @staticmethod
+    def self_comm():
+        try:
+            from mpi4py import MPI
+        except ImportError:
+            return None
+        return MPI.COMM_SELF
+
+    @staticmethod
+    def is_root(root: int = 0, comm: MPI.Intracomm | None = None):
         root = int(root)
         if root < 0:
             root = max(P.size(comm=comm) + root, 0)
@@ -339,7 +437,7 @@ class P:
 
     @staticmethod
     def gather(
-        *data, comm: Optional["MPI.Intracomm"] = None, all: bool = False, root: int = 0
+        *data, comm: MPI.Intracomm | None = None, all: bool = False, root: int = 0
     ):
         try:
             from mpi4py import MPI
@@ -401,9 +499,8 @@ class P:
                     for idx, item in enumerate(recv_payload):
                         buffers[idx][src] = item
                 return tuple(buffers)
-            else:
-                comm.send(list(prepared), dest=root, tag=tag)
-                return tuple([None] * len(prepared))
+            comm.send(list(prepared), dest=root, tag=tag)
+            return tuple([None] * len(prepared))
 
         if all:
             collected = _collect_to_root()
@@ -423,7 +520,7 @@ class P:
         return gathered
 
     @staticmethod
-    def broadcast(*data, comm: Optional["MPI.Intracomm"] = None):
+    def broadcast(*data, comm: MPI.Intracomm | None = None):
         try:
             from mpi4py import MPI
         except ImportError:
@@ -453,11 +550,61 @@ class P:
     @staticmethod
     def reduce_sum(
         *data,
-        comm: Optional["MPI.Intracomm"] = None,
+        comm: MPI.Intracomm | None = None,
         root: int = 0,
         all: bool = False,
     ):
         return reduce_sum(*data, comm=comm, root=root, all=all)
+
+    @staticmethod
+    def stable_hash(keys, seed: int = 0):
+        """A 64-bit value per key, the same on every rank."""
+        import numpy as _np
+
+        u64 = _np.uint64
+        mask = u64(0xFFFFFFFFFFFFFFFF)
+        golden = u64(0x9E3779B97F4A7C15)
+        with _np.errstate(over="ignore"):  # wrapping is the point, not an error
+            x = (
+                _np.asarray(keys).astype(u64)
+                + u64(int(seed) & 0xFFFFFFFFFFFFFFFF)
+                + golden
+            ) & mask
+            x = (x ^ (x >> u64(30))) * u64(0xBF58476D1CE4E5B9)
+            x = (x ^ (x >> u64(27))) * u64(0x94D049BB133111EB)
+        return x ^ (x >> u64(31))
+
+    @staticmethod
+    def stable_uniform(keys, seed: int = 0, low: float = 0.0, high: float = 1.0):
+        """A uniform draw in `[low, high)` per key, the same on every rank."""
+        import numpy as _np
+
+        unit = P.stable_hash(keys, seed).astype(_np.float64) / float(1 << 64)
+        return low + unit * (high - low)
+
+
+@contextmanager
+def timed(message: str, enabled: bool = True):
+    """Note that a block ran, and how long it took
+
+    Prints ``message`` to stderr on entry and ``message took Ns`` on exit,
+    tagged with the rank.
+
+    Args:
+        message: What the block is doing.
+        enabled: Logs only when true.
+    """
+    if not enabled:
+        yield
+        return
+
+    tag = f"[livn] rank={P.rank()} {message}"
+    print(tag, file=sys.stderr, flush=True)
+    start = time.time()
+    try:
+        yield
+    finally:
+        print(f"{tag} took {time.time() - start:.1f}s", file=sys.stderr, flush=True)
 
 
 def download_directory(source: str, target: str, force: bool = False) -> None:
@@ -489,8 +636,7 @@ def serialize(obj):
     """JSON serializer for objects not serializable by default json code"""
     if hasattr(obj, "tolist"):
         return obj.tolist()
-    else:
-        raise TypeError(f"Unserializable object {obj} of type {type(obj)}")
+    raise TypeError(f"Unserializable object {obj} of type {type(obj)}")
 
 
 class Jsonable:
@@ -502,7 +648,7 @@ class Jsonable:
 
     @classmethod
     def from_json(
-        cls, serialized, comm: Union["MPI.Intracomm", bool, None] = None, **loads_kwargs
+        cls, serialized, comm: MPI.Intracomm | bool | None = None, **loads_kwargs
     ):
         if isinstance(serialized, str):
             if serialized.endswith(".json"):
@@ -537,3 +683,32 @@ class DotDict:
             else:
                 result[k] = v
         return result
+
+
+NOISE_STREAM_STRIDE = 1_000_003
+
+
+def accepts_keyword(fn, name: str) -> bool:
+    """Whether ``fn`` can be called with the keyword ``name`` (``**kwargs`` counts).
+
+    For a callable object this inspects its type's ``__call__``, cached per type, so a call
+    costs a dict lookup; a builtin without a signature accepts nothing.
+    """
+    if inspect.ismethod(fn):
+        fn = fn.__func__
+    elif not (inspect.isroutine(fn) or isinstance(fn, functools.partial)):
+        fn = type(fn).__call__
+    return _accepts_keyword(fn, name)
+
+
+@functools.cache
+def _accepts_keyword(fn, name: str) -> bool:
+    try:
+        parameters = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is p.VAR_KEYWORD
+        or (p.name == name and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD))
+        for p in parameters
+    )

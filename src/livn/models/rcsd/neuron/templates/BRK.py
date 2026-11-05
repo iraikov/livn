@@ -1,18 +1,24 @@
 import numpy as np
 from neuron import h
 
+from . import axon as _axon
+from . import resting as _resting
+
+NAS_VHALF = -35.0
+NAS_SLOPE = 7.8
+"""Nas activation, at the values the mechanism hard-coded before exposing them."""
+
 
 class BRK:
     def __init__(self, params=None):
         if params is not None:
-            params = params["BoothRinzelKiehn"]
+            params = params.get("BoothRinzelKiehn", params)
+
+        self.set_default_parameters()
 
         # Create sections
         self.soma = h.Section(name="soma", cell=self)
         self.dend = h.Section(name="dend", cell=self)
-
-        # hack: use default attribute to trigger detection
-        self.hillock = self.dend
 
         # Initialize position coordinates
         self.x = self.y = self.z = 0
@@ -23,8 +29,6 @@ class BRK:
 
         if params is not None:
             self.set_parameters(params)
-        else:
-            self.set_default_parameters()
 
         self.init_topology()
         self.geometry()
@@ -33,19 +37,31 @@ class BRK:
         # Add sections to lists
         for sec in [self.soma, self.dend]:
             self.all.append(sec)
+
+        self.axon = _axon.attach(
+            self, self.soma, self.axon_params, self.global_e_pas, self.soma_gmax_Na
+        )
+        for sec in self.axon:
+            self.all.append(sec)
         self.sections = list(self.all)
+        self.configure_slow_inactivation()
 
     def set_default_parameters(self):
         self.pp = 0.5  # proportion of area taken up by soma
         self.Ltotal = 400 / np.pi  # total length of compartments
-        self.gc = 10.5  # mS/cm2; Ra in ohm-cm
+        self.gc_mS_per_cm2 = 10.5  # mS/cm2; Ra in ohm-cm
 
         self.global_e_pas = -60
         self.soma_g_pas = 0.0001
         self.soma_gmax_Na = 0.00030
+        self.soma_vhalf_Na = NAS_VHALF
+        self.soma_slope_Na = NAS_SLOPE
         self.soma_gmax_K = 0.00010
         self.soma_gmax_KCa = 0.0005
         self.soma_gmax_CaN = 0.00010
+        self.Nas_s_on = 0.0
+        self.Nas_s_floor = 0.4
+        self.Nas_s_speed = 1.0
 
         self.soma_f_Caconc = 0.004
         self.soma_alpha_Caconc = 1
@@ -63,35 +79,42 @@ class BRK:
         self.global_cm = 3
         self.global_diam = 10  # Default value
         self.cm_ratio = 1
+        self.axon_params = _axon.axon_parameters(None)
 
     def set_parameters(self, params):
-        self.pp = params.get("pp")
-        self.Ltotal = params.get("Ltotal")
-        self.gc = params.get("gc")
+        self.axon_params = _axon.axon_parameters(params)
+        self.pp = params.get("pp", self.pp)
+        self.Ltotal = params.get("Ltotal", self.Ltotal)
+        self.gc_mS_per_cm2 = params.get("gc_mS_per_cm2", self.gc_mS_per_cm2)
 
-        self.global_diam = params.get("global_diam")
-        self.global_cm = params.get("global_cm")
-        self.cm_ratio = params.get("cm_ratio", 1.0)
+        self.global_diam = params.get("global_diam", self.global_diam)
+        self.global_cm = params.get("global_cm", self.global_cm)
+        self.cm_ratio = params.get("cm_ratio", self.cm_ratio)
 
         self.global_e_pas = params.get("e_pas", -60)
-        self.soma_g_pas = params.get("soma_g_pas")
-        self.soma_gmax_Na = params.get("soma_gmax_Na")
-        self.soma_gmax_K = params.get("soma_gmax_K")
-        self.soma_gmax_KCa = params.get("soma_gmax_KCa")
-        self.soma_gmax_CaN = params.get("soma_gmax_CaN")
+        self.soma_g_pas = params.get("soma_g_pas", self.soma_g_pas)
+        self.soma_gmax_Na = params.get("soma_gmax_Na", self.soma_gmax_Na)
+        self.soma_vhalf_Na = params.get("soma_vhalf_Na", NAS_VHALF)
+        self.soma_slope_Na = params.get("soma_slope_Na", NAS_SLOPE)
+        self.soma_gmax_K = params.get("soma_gmax_K", self.soma_gmax_K)
+        self.soma_gmax_KCa = params.get("soma_gmax_KCa", self.soma_gmax_KCa)
+        self.soma_gmax_CaN = params.get("soma_gmax_CaN", self.soma_gmax_CaN)
+        self.Nas_s_on = params.get("Nas_s_on", self.Nas_s_on)
+        self.Nas_s_floor = params.get("Nas_s_floor", self.Nas_s_floor)
+        self.Nas_s_speed = params.get("Nas_s_speed", self.Nas_s_speed)
 
-        self.soma_f_Caconc = params.get("soma_f_Caconc")
-        self.soma_alpha_Caconc = params.get("soma_alpha_Caconc")
-        self.soma_kCa_Caconc = params.get("soma_kCa_Caconc")
+        self.soma_f_Caconc = params.get("soma_f_Caconc", self.soma_f_Caconc)
+        self.soma_alpha_Caconc = params.get("soma_alpha_Caconc", self.soma_alpha_Caconc)
+        self.soma_kCa_Caconc = params.get("soma_kCa_Caconc", self.soma_kCa_Caconc)
 
-        self.dend_g_pas = params.get("dend_g_pas")
-        self.dend_gmax_CaN = params.get("dend_gmax_CaN")
-        self.dend_gmax_CaL = params.get("dend_gmax_CaL")
-        self.dend_gmax_KCa = params.get("dend_gmax_KCa")
+        self.dend_g_pas = params.get("dend_g_pas", self.dend_g_pas)
+        self.dend_gmax_CaN = params.get("dend_gmax_CaN", self.dend_gmax_CaN)
+        self.dend_gmax_CaL = params.get("dend_gmax_CaL", self.dend_gmax_CaL)
+        self.dend_gmax_KCa = params.get("dend_gmax_KCa", self.dend_gmax_KCa)
 
-        self.dend_f_Caconc = params.get("dend_f_Caconc")
-        self.dend_alpha_Caconc = params.get("dend_alpha_Caconc")
-        self.dend_kCa_Caconc = params.get("dend_kCa_Caconc")
+        self.dend_f_Caconc = params.get("dend_f_Caconc", self.dend_f_Caconc)
+        self.dend_alpha_Caconc = params.get("dend_alpha_Caconc", self.dend_alpha_Caconc)
+        self.dend_kCa_Caconc = params.get("dend_kCa_Caconc", self.dend_kCa_Caconc)
 
     def lambda_f(self, section, freq):
         if section.n3d() < 2:
@@ -137,15 +160,18 @@ class BRK:
 
     def init_ic(self, v_init):
         h.finitialize(v_init)
-        seg = self.soma(0.5)
-        self.soma.ic_constant = -(seg.ina + seg.ik + seg.ica + seg.i_pas)
+        self.measure_ic()
+
+    def measure_ic(self):
+        _resting.pin(list(self.sections) or [self.soma, self.dend])
 
     def biophys(self):
         # Set global parameters
         for sec in [self.soma, self.dend]:
             sec.Ra = 1
             sec.Ra = (
-                1e-6 / (self.gc / self.pp * (h.area(0.5, sec=sec) * 1e-8) * 1e-3)
+                1e-6
+                / (self.gc_mS_per_cm2 / self.pp * (h.area(0.5, sec=sec) * 1e-8) * 1e-3)
             ) / (2 * h.ri(0.5, sec=sec))
             sec.cm = self.global_cm
 
@@ -161,9 +187,10 @@ class BRK:
         self.soma.insert("Nas")
         self.soma.insert("CaN")
         self.soma.insert("KCa")
-        self.soma.insert("extracellular")  # For stimulation
 
         self.soma.gmax_Nas = self.soma_gmax_Na
+        self.soma.vhalf_Nas = self.soma_vhalf_Na
+        self.soma.slope_Nas = self.soma_slope_Na
         self.soma.gmax_Kdr = self.soma_gmax_K
         self.soma.gmax_CaN = self.soma_gmax_CaN
         self.soma.gmax_KCa = self.soma_gmax_KCa
@@ -182,7 +209,6 @@ class BRK:
         self.dend.insert("KCa")
         self.dend.insert("Ca_conc")
         self.dend.insert("K_conc")
-        self.dend.insert("extracellular")  # For stimulation
 
         self.dend.f_Ca_conc = self.dend_f_Caconc
         self.dend.alpha_Ca_conc = self.dend_alpha_Caconc
@@ -194,6 +220,24 @@ class BRK:
         self.dend.gmax_CaN = self.dend_gmax_CaN
         self.dend.gmax_CaL = self.dend_gmax_CaL
         self.dend.gmax_KCa = self.dend_gmax_KCa
+
+        self.configure_axon()
+        self.configure_slow_inactivation()
+        _resting.insert_constant(
+            [self.soma, self.dend, *(getattr(self, "axon", None) or [])]
+        )
+
+    def configure_slow_inactivation(self):
+        for sec in [self.soma, *(getattr(self, "axon", None) or [])]:
+            sec.s_on_Nas = float(self.Nas_s_on)
+            sec.s_floor_Nas = float(self.Nas_s_floor)
+            sec.s_speed_Nas = float(self.Nas_s_speed)
+
+    def configure_axon(self):
+        if getattr(self, "axon", None):
+            _axon.configure(
+                self.axon, self.axon_params, self.global_e_pas, self.soma_gmax_Na
+            )
 
     def position(self, x, y, z):
         for sec in [self.soma, self.dend]:

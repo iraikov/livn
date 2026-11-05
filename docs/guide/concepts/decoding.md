@@ -13,24 +13,30 @@ class MyDecoding(Decoding):
     duration: int = 1000
 
     def setup(self, env):
-        """Optional: configure the environment before simulation (e.g., enable recordings)"""
-        env.record_spikes()
+        """Optional: configure the environment before simulation (e.g., enable recordings).
 
-    def __call__(self, env, it, tt, iv, vv, im, mp):
-        """Process raw recordings and return structured output"""
-        return {"n_spikes": len(tt) if tt is not None else 0}
+        Return the env to support immutable backends.
+        """
+        return env.record_spikes()
+
+    def __call__(self, signal, env=None):
+        """Process one signal's channels and return structured output"""
+        return {"n_spikes": 0 if signal.spike_times is None else len(signal.spike_times)}
 ```
 
-The six arguments to `__call__` correspond to the raw recording outputs from [`env.run()`](/guide/concepts/env):
+`signal` is a [`Run`](/guide/concepts/env#running-a-simulation) containing the recordings of one simulated window.
 
-| Argument | Type | Description |
-|----------|------|-------------|
-| `it` | `int[]` | Spiking neuron IDs |
-| `tt` | `float[]` | Spike times (ms) |
-| `iv` | `int[]` | Voltage-recorded neuron IDs |
-| `vv` | `float[n, T]` | Voltage traces |
-| `im` | `int[]` | Membrane-current-recorded neuron IDs |
-| `mp` | `float[n, T]` | Membrane current traces |
+```python
+signal.spike_ids, signal.spike_times   # the spikes
+signal.voltage, signal.voltage_dt      # the trace and the dt it was sampled at
+signal["threshold"].values             # a model-defined channel
+```
+
+```python
+Slice(start=100, stop=500)(signal)           # ignores env; nothing else required
+MeanFiringRate(duration=500)(signal, env)    # reduces over env.comm
+LFP(duration=500)(signal, env)               # needs env.io to reach the electrodes
+```
 
 ## Using decodings
 
@@ -40,7 +46,7 @@ Decodings are passed to `env()` (the callable interface) rather than `env.run()`
 from livn.decoding import MeanFiringRate
 
 result = env(decoding=MeanFiringRate(duration=1000))
-# result = {"rate_hz": 3.2, "total_spikes": 320, "n_units": 10, ...}
+# result = {"rate": 3.2, "total_spikes": 320, "n_units": 10, ...}
 ```
 
 ## Built-in decodings
@@ -90,7 +96,7 @@ Computes the population mean firing rate in Hz:
 from livn.decoding import MeanFiringRate
 
 result = env(decoding=MeanFiringRate(duration=5000))
-# {"rate_hz": 3.1, "total_spikes": 155, "n_units": 10, "duration_s": 5.0}
+# {"rate": 3.1, "total_spikes": 155, "n_units": 10, "duration": 5000.0}
 ```
 
 ### ActiveFraction
@@ -136,30 +142,23 @@ result = env(decoding=AvalancheAnalysis(duration=5000))
 # Includes branching_ratio, power_law_exponent, mean_size, mean_duration, ...
 ```
 
-### ArrowDataset
+### Saving raw output
 
-Saves raw simulation output to Arrow files that can be loaded with [HF Datasets](https://huggingface.co/docs/datasets). Each call writes an independently valid shard, so the data is usable even if the process is interrupted. Extends `GatherAndMerge` to handle distributed simulations automatically.
+To keep raw simulation output as an Arrow dataset, gather it with `GatherAndMerge` and write it with [`livn.data.arrow.store`](/guide/advanced/recording-sessions#arrow-datasets). Each call adds one row (a shard) to the split, so the dataset is readable after every call, and `ground_truth` chooses the cell-space columns (`it`/`tt`, `iv`/`vv`, `im`/`mp`) that are kept beside the channel-space ones:
 
 ```python
-from livn.decoding import ArrowDataset
+from livn.data import arrow, open
+from livn.decoding import GatherAndMerge
 
-decoding = ArrowDataset(
-    duration=5000,
-    directory="./output/my_dataset",
-    spikes=True,
-    voltages=True,
-    membrane_currents=False,
-)
+decoding = GatherAndMerge(duration=5000, spikes=True, voltages=True, membrane_currents=False)
 
-# Each call writes a new shard (data-00000.arrow, data-00001.arrow, ...)
 for _ in range(10):
-    env(decoding=decoding)
+    run = env(decoding=decoding)
+    arrow.store(run, "./output/my_dataset", ground_truth=("spikes", "voltage"))
 
-# Load as a HF Dataset
-ds = decoding.dataset()
+recording = open("./output/my_dataset")   # an ArrowRecording; one segment per call
+recording.ground_truth("voltage", segment=0)
 ```
-
-New instances pick up where previous ones left off by counting existing shards on disk, so the decoding object can be safely destroyed and recreated without data loss.
 
 ## Composing decodings
 

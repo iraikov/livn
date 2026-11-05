@@ -2,10 +2,14 @@ name: CI
 
 on:
   workflow_dispatch: # manual
-  # push:
-  #   branches: [main]
-  # pull_request:
-  #   branches: [main]
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # the backend test suites and long reference comparisons, weekly rather
+    # than on every push
+    - cron: "0 3 * * 0"
 
 env:
   UV_CACHE_DIR: /tmp/.uv-cache
@@ -17,10 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
-      - run: uvx ruff format --check
-      - run: uvx ruff check
+      - run: uv run --frozen --only-group dev ruff format --check
+      - run: uv run --frozen --only-group dev ruff check
 
-  download-ei1:
+  types:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -30,25 +34,29 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --group dev --extra optimization
+      - run: uv run ty check src/livn/optimization
 
-      - name: Cache EI1 system
-        id: cache-ei1
-        uses: actions/cache@v5
+  fast:
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
         with:
-          path: systems/graphs/EI1
-          key: ei1-system-v1
-
-      - name: Install minimal dependencies
-        if: steps.cache-ei1.outputs.cache-hit != 'true'
-        run: uv sync --group dev
-
-      - name: Download EI1 system
-        if: steps.cache-ei1.outputs.cache-hit != 'true'
-        run: uv run tests/cli download-ei1
+          enable-cache: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: uv sync --group dev --extra optimization
+      - name: Run the fast tier
+        run: uv run tests/cli fast
 
   test-default:
     runs-on: ubuntu-latest
-    needs: [lint, download-ei1]
+    needs: [lint, fast]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -57,23 +65,17 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Restore EI1 system
-        uses: actions/cache/restore@v5
-        with:
-          path: systems/graphs/EI1
-          key: ei1-system-v1
-          fail-on-cache-miss: true
 
       - name: Install dependencies
         run: uv sync --group dev
 
       - name: Run tests
-        run: uv run tests/cli test --backend none
+        run: uv run tests/cli verify --backend none${{ github.event_name == 'schedule' && ' --slow' || '' }}
 
   test-diffrax:
     runs-on: ubuntu-latest
-    needs: [lint, download-ei1]
+    needs: [lint, fast]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -83,22 +85,16 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Restore EI1 system
-        uses: actions/cache/restore@v5
-        with:
-          path: systems/graphs/EI1
-          key: ei1-system-v1
-          fail-on-cache-miss: true
-
       - name: Install dependencies
-        run: uv sync --group dev --group diffrax
+        run: uv sync --group dev --extra optimization
 
       - name: Run tests
-        run: uv run tests/cli test --backend diffrax
+        run: uv run tests/cli verify --backend diffrax${{ github.event_name == 'schedule' && ' --slow' || '' }}
 
   test-neuron:
     runs-on: ubuntu-latest
-    needs: [lint, download-ei1]
+    needs: [lint, fast]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -107,13 +103,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Restore EI1 system
-        uses: actions/cache/restore@v5
-        with:
-          path: systems/graphs/EI1
-          key: ei1-system-v1
-          fail-on-cache-miss: true
 
       - name: Install system dependencies
         run: |
@@ -123,12 +112,22 @@ jobs:
       - name: Install Python dependencies
         uses: ./.github/actions/install-neuron
 
-      - name: Run tests
-        run: uv run tests/cli test --backend neuron --oversubscribe
+      - name: Build the graph directory the h5 tests read
+        run: uv run --with machinable --with matplotlib tests/cli generate-system
 
-  test-brian2:
-    runs-on: ubuntu-latest
-    needs: [lint, download-ei1]
+      - name: Run tests
+        run: uv run tests/cli verify --backend neuron --oversubscribe${{ github.event_name == 'schedule' && ' --slow' || '' }}
+
+  test-native:
+    # the native backend: librcsd built with the platform's C compiler, then
+    # the contract tier on the pyfive graph readers (no MPI, no HDF5 library)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    needs: [lint, fast]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -138,27 +137,78 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Restore EI1 system
-        uses: actions/cache/restore@v5
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - name: Install dependencies
+        shell: bash
+        run: uv sync --group dev
+
+      - name: Build librcsd
+        shell: bash
+        run: uv run python -c "from livn.backend.native.build import compile_library; print(compile_library(force=True))"
+
+      - name: Run the native unit tests
+        shell: bash
+        run: uv run pytest tests/unit/test_native_build.py -q
+
+      # no graph needed: ParallelSystem is cells without a network, which is
+      # what makes this a usable check of the library on a runner with no
+      # downloaded system
+      - name: Simulate without a graph
+        shell: bash
+        run: |
+          uv run python -c "
+          from livn.backend import backend
+          assert backend() == 'native', backend()
+          from livn.env import Env
+          env = Env(64).init()
+          env.record_spikes()
+          run = env.run(100)
+          assert run.duration == 100
+          print('64 cells x 100 ms on', backend())
+          env.close()
+          "
+
+      - name: Run the contract tier
+        if: runner.os != 'Windows'
+        shell: bash
+        run: uv run tests/cli verify --tier contract --backend native${{ github.event_name == 'schedule' && ' --slow' || '' }}
+
+  test-brian2:
+    runs-on: ubuntu-latest
+    needs: [lint, fast]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
         with:
-          path: systems/graphs/EI1
-          key: ei1-system-v1
-          fail-on-cache-miss: true
+          enable-cache: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libgsl-dev
 
       - name: Install dependencies
-        run: uv sync --group dev --group brian2
+        run: uv sync --group dev --extra brian2
 
+      # the concurrency tier tests nothing brian2-specific: it declares no
+      # Capability.MPI, so the collective-symmetry checks skip and test_env is
+      # pinned to a single rank, leaving only the backend-agnostic
+      # rank-invariance checks that the neuron and default jobs already run.
+      # It costs ~45 min here because every Env build recompiles brian2's
+      # generated C++.
       - name: Run tests
-        run: uv run tests/cli test --backend brian2
+        run: uv run tests/cli verify --backend brian2 --skip-tier concurrency${{ github.event_name == 'schedule' && ' --slow' || '' }}
         env:
           LIVN_USE_LIBGSL: "1"
 
   test-neuron-macos:
     runs-on: macos-latest
-    needs: [lint, download-ei1]
+    needs: [lint, fast]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -167,13 +217,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Restore EI1 system
-        uses: actions/cache/restore@v5
-        with:
-          path: systems/graphs/EI1
-          key: ei1-system-v1
-          fail-on-cache-miss: true
 
       - name: Install system dependencies
         run: brew install hdf5-mpi
@@ -181,5 +224,8 @@ jobs:
       - name: Install Python dependencies
         uses: ./.github/actions/install-neuron
 
+      - name: Build the graph directory the h5 tests read
+        run: uv run --with machinable --with matplotlib tests/cli generate-system
+
       - name: Run tests
-        run: uv run tests/cli test --backend neuron --oversubscribe
+        run: uv run tests/cli verify --backend neuron --oversubscribe${{ github.event_name == 'schedule' && ' --slow' || '' }}

@@ -1,17 +1,22 @@
+import hashlib
+import json
 import math
 import os
 import uuid
-import json
 from collections import defaultdict
+from enum import IntEnum
 from pathlib import Path
+from typing import ClassVar
 
-from machinable import Component
-from machinable.utils import save_file
-from pydantic import BaseModel, Field, model_validator
-from typing import Dict, Optional
+import h5py
+import matplotlib.pyplot as plt
 import numpy as np
-from miv_simulator.utils.io import create_neural_h5
-from miv_simulator.config import SWCTypesDef
+from machinable import Interface
+from machinable.config import to_dict
+from machinable.utils import save_file
+from matplotlib.collections import LineCollection
+from matplotlib.colors import to_rgba
+from mpi4py import MPI
 from neuroh5.io import (
     NeuroH5ProjectionGen,
     read_cell_attributes,
@@ -20,15 +25,191 @@ from neuroh5.io import (
     write_cell_attributes,
     write_graph,
 )
-from mpi4py import MPI
+from pydantic import BaseModel, Field, model_validator
+
 from livn.io import LightArray, electrode_array_coordinates_for_area
 from livn.utils import import_object_by_path
-import matplotlib.pyplot as plt
-from matplotlib.collections import LineCollection
-from matplotlib.colors import to_rgba
-
 
 _SYN_TYPE_LOOKUP = {"excitatory": 0, "inhibitory": 1}
+_INHIBITORY = ("gabaergic", "glycinergic")
+
+
+def _released(transmitter: str | None, synapse_type: str) -> str:
+    if transmitter:
+        return transmitter
+    return "glutamatergic" if synapse_type == "excitatory" else "gabaergic"
+
+
+def _single_compartment(soma_only: bool | None, synapse_type: str) -> bool:
+    if soma_only is not None:
+        return bool(soma_only)
+    return synapse_type == "inhibitory"
+
+
+CONNECTIVITY_CHUNK = 2048
+GRAPH_FORMAT_VERSION = 1
+WEIGHTS_NAMESPACE = "Weights"
+REGION_NAMESPACE = "Region"
+
+
+class StableRandom:
+    __slots__ = ("_key", "_pos")
+
+    def __init__(self, seed: int, *tags: str):
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(str(int(seed)).encode())
+        for tag in tags:
+            digest.update(b"\x00" + tag.encode())
+        self._key = np.frombuffer(digest.digest(), dtype="<u8").copy()
+        self._pos = 0
+
+    def _raw(self, n: int, at: int | None) -> np.ndarray:
+        counter = self._pos if at is None else int(at)
+        raw = np.random.Philox(key=self._key, counter=counter).random_raw(n)
+        if at is None:
+            self._pos += n
+        return raw
+
+    def random(self, n: int, at: int | None = None) -> np.ndarray:
+        return (self._raw(n, at) >> np.uint64(40)).astype(np.float32) * np.float32(
+            2.0**-24
+        )
+
+    def uniform(self, low: float, high: float, size: int) -> np.ndarray:
+        return (
+            np.float32(low) + (np.float32(high) - np.float32(low)) * self.random(size)
+        ).astype(np.float32)
+
+
+class SWCTypesDef(IntEnum):
+    """SWC section-type codes (Cannon et al. convention, matching neuroh5)."""
+
+    soma = 1
+    axon = 2
+    basal = 3
+    apical = 4
+    trunk = 5
+    tuft = 6
+    ais = 7
+    hillock = 8
+
+
+_grp_h5types = "H5Types"
+_grp_populations = "Populations"
+_grp_valid_population_projections = "Valid population projections"
+_path_population_labels = f"/{_grp_h5types}/Population labels"
+_path_population_range = f"/{_grp_h5types}/Population range"
+_path_population_projections = f"/{_grp_h5types}/Population projections"
+
+
+def _h5_get_group(h, groupname):
+    if groupname in h:
+        return h[groupname]
+    return h.create_group(groupname)
+
+
+def _h5_get_dataset(g, dsetname, **kwargs):
+    if dsetname in g:
+        return g[dsetname]
+    return g.create_dataset(dsetname, (0,), **kwargs)
+
+
+def create_neural_h5(
+    output_filepath: str,
+    cell_distributions: dict[str, dict[str, int]],
+    synapses: dict[str, dict[str, object]],
+    population_definitions: dict[str, int],
+    gap_junctions: dict | None = None,
+) -> None:
+    """Write the NeuroH5 ``H5Types`` group (populations and projections).
+
+    Args:
+        output_filepath: Target ``.h5`` file (opened in append mode).
+        cell_distributions: ``{population: {layer: count}}``.
+        synapses: ``{post: {pre: ...}}`` used to enumerate projections
+            (ignored when ``gap_junctions`` is provided).
+        population_definitions: ``{population: enum_index}``.
+        gap_junctions: Optional ``{(post, pre): ...}`` used for projections
+            instead of ``synapses``.
+    """
+    populations = []
+    for pop_name, pop_idx in population_definitions.items():
+        if pop_name not in cell_distributions:
+            raise ValueError(
+                f"Definitions contain a population '{pop_name}' that is not "
+                f"specified in the cell distribution populations "
+                f"({', '.join(list(cell_distributions))})"
+            )
+        pop_count = sum(cell_distributions[pop_name].values())
+        populations.append((pop_name, pop_idx, pop_count))
+    populations.sort(key=lambda x: x[1])
+
+    projections = []
+    if gap_junctions:
+        for post, pre in gap_junctions:
+            projections.append(
+                (population_definitions[pre], population_definitions[post])
+            )
+    else:
+        for post, connection_dict in synapses.items():
+            projections.extend(
+                (population_definitions[pre], population_definitions[post])
+                for pre in connection_dict
+            )
+
+    # HDF5 enumerated type for the population label
+    mapping = dict(population_definitions.items())
+    dt_population_labels = h5py.special_dtype(enum=(np.uint16, mapping))
+
+    with h5py.File(output_filepath, "a") as h5:
+        h5[_path_population_labels] = dt_population_labels
+
+        dt_populations = np.dtype(
+            [
+                ("Start", np.uint64),
+                ("Count", np.uint32),
+                ("Population", h5[_path_population_labels].dtype),
+            ]
+        )
+        h5[_path_population_range] = dt_populations
+        dt = h5[_path_population_range].dtype
+
+        g = _h5_get_group(h5, _grp_h5types)
+
+        dset = _h5_get_dataset(
+            g, _grp_populations, maxshape=(len(populations),), dtype=dt
+        )
+        dset.resize((len(populations),))
+        a = np.zeros(len(populations), dtype=dt)
+        start = 0
+        for enum_id, (_name, idx, count) in enumerate(populations):
+            a[enum_id]["Start"] = start
+            a[enum_id]["Count"] = count
+            a[enum_id]["Population"] = idx
+            start += count
+        dset[:] = a
+
+        dt_projections = np.dtype(
+            [
+                ("Source", h5[_path_population_labels].dtype),
+                ("Destination", h5[_path_population_labels].dtype),
+            ]
+        )
+        h5[_path_population_projections] = dt_projections
+        dt = h5[_path_population_projections]
+
+        dset = _h5_get_dataset(
+            g,
+            _grp_valid_population_projections,
+            maxshape=(len(projections),),
+            dtype=dt,
+        )
+        dset.resize((len(projections),))
+        a = np.zeros(len(projections), dtype=dt)
+        for i, (src, dst) in enumerate(projections):
+            a[i]["Source"] = int(src)
+            a[i]["Destination"] = int(dst)
+        dset[:] = a
 
 
 def bounding_box(xs, ys) -> tuple:  # ((xmin, ymin), (xmax, ymax))
@@ -42,27 +223,46 @@ def rectangle(
     count: int,
     rng: np.random.Generator,
     *,
+    margin: float = 0.0,
     x_range: tuple[float, float] = (0.0, 4000.0),
     y_range: tuple[float, float] = (0.0, 4000.0),
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     xmin, xmax = float(x_range[0]), float(x_range[1])
     ymin, ymax = float(y_range[0]), float(y_range[1])
+    if xmin + margin > xmax - margin or ymin + margin > ymax - margin:
+        raise ValueError(
+            f"a margin of {margin:g} um leaves no interior in a "
+            f"{xmax - xmin:g} x {ymax - ymin:g} um rectangle"
+        )
 
     xs = rng.uniform(xmin, xmax, size=count).astype(np.float32)
     ys = rng.uniform(ymin, ymax, size=count).astype(np.float32)
-    return xs, ys
+    interior = (
+        (xs >= xmin + margin)
+        & (xs <= xmax - margin)
+        & (ys >= ymin + margin)
+        & (ys <= ymax - margin)
+    )
+    return xs, ys, interior
 
 
 def disk(
     count: int,
     rng: np.random.Generator,
     *,
+    margin: float = 0.0,
     center: tuple[float, float] = (0.0, 0.0),
     radius: float = 500.0,
     inner_radius: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     cx, cy = float(center[0]), float(center[1])
     r_in, r_out = float(inner_radius), float(radius)
+    outer, inner = r_out - margin, (r_in + margin if r_in > 0.0 else 0.0)
+    if outer < inner:
+        raise ValueError(
+            f"a margin of {margin:g} um leaves no interior in a disk of radius "
+            f"{r_out:g} um"
+        )
 
     u = rng.random(size=count)
     r = np.sqrt(u * (r_out**2 - r_in**2) + r_in**2)
@@ -70,17 +270,40 @@ def disk(
     return (
         (cx + r * np.cos(theta)).astype(np.float32),
         (cy + r * np.sin(theta)).astype(np.float32),
+        (r <= outer) & (r >= inner),
     )
 
 
 class PopulationConfig(BaseModel):
     """Specification for a population in the 2D culture."""
 
-    ratio: Optional[float] = Field(
+    ratio: float | None = Field(
         default=None, ge=0.0, description="proportion of the global cell count"
     )
-    count: Optional[int] = Field(default=None, ge=0)
+    count: int | None = Field(default=None, ge=0)
     synapse_type: str = Field("excitatory")
+    transmitter: str | None = Field(
+        default=None,
+        description=(
+            "What this population releases: glutamatergic, cholinergic, "
+            "gabaergic or glycinergic. Defaults from synapse_type."
+        ),
+    )
+    soma_only: bool | None = Field(
+        default=None,
+        description=(
+            "Single-compartment cells, which can only receive on the soma. "
+            "Defaults true for inhibitory populations. "
+        ),
+    )
+
+    @property
+    def released(self) -> str:
+        return _released(self.transmitter, self.synapse_type)
+
+    @property
+    def single_compartment(self) -> bool:
+        return _single_compartment(self.soma_only, self.synapse_type)
 
     @model_validator(mode="after")
     def _validate(self) -> "PopulationConfig":
@@ -92,20 +315,44 @@ class PopulationConfig(BaseModel):
             raise ValueError(
                 f"synapse_type must be one of {list(_SYN_TYPE_LOOKUP)}, got '{self.synapse_type}'"
             )
+        expected = "inhibitory" if self.released in _INHIBITORY else "excitatory"
+        if expected != self.synapse_type:
+            raise ValueError(
+                f"a population releasing {self.released!r} is {expected}, but "
+                f"synapse_type is {self.synapse_type!r}; the transmitter sets "
+                "the mechanism and synapse_type is what `syn_types` records, "
+                "so the two must agree"
+            )
         return self
 
 
 class ConnectivityConfig(BaseModel):
-    """Gaussian distance-dependent connectivity specification"""
+    """Distance-dependent connectivity specification.
 
-    sigma: float = Field(
-        ..., gt=0.0, description="Gaussian width parameter (space units)"
+    The ``kernel`` selects the shape of the distance dependence:
+
+    * ``"exponential"``: ``exp(-d / sigma)``. Heavy-tailed matching the long
+      reach of free-growing 2D-culture axons in organoid systems.
+    * ``"gaussian"``: ``exp(-d^2 / (2 sigma^2))``. Tissue-like local wiring.
+
+    ``sigma`` is the length constant in space units (Gaussian width or, for the
+    exponential kernel, the decay constant lambda). ``mean_degree`` fixes the
+    expected in-degree via amplitude normalisation, so ``sigma`` controls only
+    the spatial spread of each neuron's connections, not their number.
+    """
+
+    kernel: str = Field(
+        default="exponential",
+        description="Distance-kernel shape: 'exponential' or 'gaussian'",
     )
-    mean_degree: float | Dict[str, float] = Field(
+    sigma: float = Field(
+        ..., gt=0.0, description="Length constant lambda/sigma (space units)"
+    )
+    mean_degree: float | dict[str, float] = Field(
         default=100.0,
         description="Target average number of incoming connections per neuron",
     )
-    cutoff: Optional[float] = Field(
+    cutoff: float | None = Field(
         default=None,
         ge=0.0,
         le=1.0,
@@ -113,27 +360,44 @@ class ConnectivityConfig(BaseModel):
     )
     allow_self_connections: bool = False
 
+    @model_validator(mode="after")
+    def _validate_kernel(self) -> "ConnectivityConfig":
+        if self.kernel not in {"exponential", "gaussian"}:
+            raise ValueError(
+                f"kernel must be 'exponential' or 'gaussian', got '{self.kernel}'"
+            )
+        return self
+
 
 class SynapseRecord(BaseModel):
     syn_ids: list[int] = Field(default_factory=list)
     syn_types: list[int] = Field(default_factory=list)
     syn_cdists: list[float] = Field(default_factory=list)
+    syn_secs: list[int] = Field(default_factory=list)
+    swc_types: list[int] = Field(default_factory=list)
 
-    def add(self, syn_type: int, distance: float) -> int:
+    def add(self, syn_type: int, distance: float, sec: int, swc_type: int) -> int:
         syn_id = len(self.syn_ids)
         self.syn_ids.append(syn_id)
         self.syn_types.append(syn_type)
         self.syn_cdists.append(distance)
+        self.syn_secs.append(sec)
+        self.swc_types.append(swc_type)
         return syn_id
 
 
-class Generate2DSystem(Component):
+class Generate2DSystem(Interface):
     class Config(BaseModel):
         area: str = Field(default="systems.generate_2d.rectangle")
         area_kwargs: dict = Field(default_factory=dict)
+        margin: float = Field(
+            default=0.0,
+            ge=0.0,
+            description=("Outer margin to avoid boundary effects"),
+        )
         z_range: tuple[float, float] = Field(default=(0.0, 10.0))
-        total_cells: Optional[int] = Field(default=None, ge=1)
-        populations: Dict[str, PopulationConfig] = Field(
+        total_cells: int | None = Field(default=None, ge=1)
+        populations: dict[str, PopulationConfig] = Field(
             default={
                 "EXC": {"ratio": 0.8, "synapse_type": "excitatory"},
                 "INH": {"ratio": 0.2, "synapse_type": "inhibitory"},
@@ -141,13 +405,18 @@ class Generate2DSystem(Component):
         )
         connectivity: ConnectivityConfig = Field(
             default={
-                "sigma": 200.0,
-                "mean_degree": 100.0,
-                "cutoff": 0.1,
+                "kernel": "exponential",
+                "sigma": 600.0,
+                "mean_degree": {"default": 0.0},
+                "cutoff": None,
                 "allow_self_connections": False,
             }
         )
-        population_definitions: Dict[str, int] = Field(default={"EXC": 10, "INH": 11})
+        synapse_overrides: dict[str, dict[str, dict]] = Field(
+            default_factory=dict,
+            description=("Per-projection changes to the transmitter template"),
+        )
+        population_definitions: dict[str, int] = Field(default={"EXC": 10, "INH": 11})
         random_seed: int = 123
         output_directory: str | None = None
 
@@ -163,6 +432,41 @@ class Generate2DSystem(Component):
             zmin, zmax = self.z_range
             if zmin > zmax:
                 raise ValueError("z_range must satisfy zmin <= zmax")
+
+            if self.margin > 0.0:
+                import_object_by_path(self.area)(
+                    0,
+                    np.random.default_rng(0),
+                    margin=self.margin,
+                    **(self.area_kwargs or {}),
+                )
+
+            connectivity = self.connectivity
+            degrees = (
+                connectivity.get("mean_degree")
+                if isinstance(connectivity, dict)
+                else connectivity.mean_degree
+            )
+            valid = {
+                f"{pre}->{post}"
+                for pre in self.populations
+                for post in self.populations
+            }
+            if isinstance(degrees, dict):
+                unknown = sorted(set(degrees) - valid - {"default"})
+                if unknown:
+                    raise ValueError(
+                        f"mean_degree names {unknown}, which are not projections "
+                        f"of this system. Expected 'default' or one of "
+                        f"{sorted(valid)}"
+                    )
+
+            unknown = sorted(set(self.synapse_overrides) - valid)
+            if unknown:
+                raise ValueError(
+                    f"synapse_overrides names {unknown}, which are not "
+                    f"projections of this system. Expected one of {sorted(valid)}"
+                )
             return self
 
     @property
@@ -183,24 +487,36 @@ class Generate2DSystem(Component):
             return os.path.join(self.config.output_directory, "graph.json")
         return self.local_directory("graph.json")
 
-    def mea(self, pitch: float = 50, overwrite: bool = True):
+    def mea(
+        self,
+        pitch: float = 50,
+        overwrite: bool = True,
+        coordinates: list | None = None,
+        input_radius: float = 50,
+        output_radius: float = 80,
+    ):
         fn = os.path.join(self.config.output_directory, "mea.json")
         if not overwrite and os.path.isfile(fn):
             raise FileExistsError("mea.json already exists")
         z_min, z_max = self.config.z_range
+        z = z_min + (z_max - z_min) / 2
 
-        with open(self.graph_filepath, "r") as f:
-            graph = json.load(f)
-        area = graph["architecture"]["config"]["area"]
-        bounds = (tuple(area[0]), tuple(area[1]))
-        coords = electrode_array_coordinates_for_area(
-            pitch=pitch, area=bounds, z=z_min + (z_max - z_min) / 2
-        )
+        if coordinates is not None:
+            coords = np.asarray(
+                [[c[0], c[1], c[2], c[3] if len(c) > 3 else z] for c in coordinates],
+                dtype=float,
+            )
+        else:
+            with open(self.graph_filepath) as f:
+                graph = json.load(f)
+            area = graph["architecture"]["config"]["area"]
+            bounds = (tuple(area[0]), tuple(area[1]))
+            coords = electrode_array_coordinates_for_area(pitch=pitch, area=bounds, z=z)
 
         data = {
             "electrode_coordinates": coords.tolist(),
-            "input_radius": 50,
-            "output_radius": 80,
+            "input_radius": input_radius,
+            "output_radius": output_radius,
         }
 
         with open(fn, "w") as f:
@@ -211,8 +527,8 @@ class Generate2DSystem(Component):
     def lightarray(
         self,
         fiber_coordinates: list[list[float]] | None = None,
-        fiber_height_um: float = 100.0,
-        wavelength_nm: float = 473.0,
+        fiber_height: float = 100.0,
+        wavelength: float = 473.0,
         overwrite: bool = False,
     ):
         """Write a ``lightarray.json`` for use with ``LightArray.from_directory``.
@@ -220,25 +536,25 @@ class Generate2DSystem(Component):
         Args:
             fiber_coordinates: Explicit ``[[id, x, y, z], ...]`` fibre positions.
                 If *None*, a single fibre is placed at the centre of the culture
-                area at ``-fiber_height_um`` above the surface.
+                area at ``-fiber_height`` above the surface.
         """
         fn = os.path.join(self.config.output_directory, "lightarray.json")
         if not overwrite and os.path.isfile(fn):
             raise FileExistsError("lightarray.json already exists.")
 
         if fiber_coordinates is None:
-            with open(self.graph_filepath, "r") as f:
+            with open(self.graph_filepath) as f:
                 graph = json.load(f)
             area = graph["architecture"]["config"]["area"]
             bounds = (tuple(area[0]), tuple(area[1]))
             (xmin, ymin), (xmax, ymax) = bounds
             fiber_coordinates = [
-                [0, (xmin + xmax) / 2, (ymin + ymax) / 2, -fiber_height_um]
+                [0, (xmin + xmax) / 2, (ymin + ymax) / 2, -fiber_height]
             ]
 
         la = LightArray(
             fiber_coordinates=np.array(fiber_coordinates, dtype=np.float32),
-            wavelength_nm=wavelength_nm,
+            wavelength=wavelength,
         )
 
         with open(fn, "w") as f:
@@ -246,9 +562,67 @@ class Generate2DSystem(Component):
 
         return la
 
+    TRANSMITTERS: ClassVar[dict] = {
+        "glutamatergic": (
+            {
+                "AMPA": {"e": 0, "g_unit": 0.0005, "tau_decay": 3.0, "tau_rise": 0.5},
+                "NMDA": {"e": 0, "g_unit": 0.0005, "tau_decay": 80.0, "tau_rise": 0.5},
+            },
+            1,
+        ),
+        "cholinergic": (
+            {"AMPA": {"e": 0, "g_unit": 0.0005, "tau_decay": 7.0, "tau_rise": 0.5}},
+            7,
+        ),
+        "glycinergic": (
+            {
+                "GABA_A": {
+                    "e": -70,
+                    "g_unit": 0.00025,
+                    "tau_decay": 5.0,
+                    "tau_rise": 0.3,
+                }
+            },
+            5,
+        ),
+        "gabaergic": (
+            {"GABA_A": {"e": -60, "g_unit": 0.001, "tau_decay": 6.0, "tau_rise": 0.3}},
+            1,
+        ),
+    }
+
+    def _projection_synapse(self, pre: str, post: str):
+        pre_cfg = self.config.populations[pre]
+        post_cfg = self.config.populations[post]
+
+        released = _released(pre_cfg.transmitter, pre_cfg.synapse_type)
+        soma_only = _single_compartment(post_cfg.soma_only, post_cfg.synapse_type)
+        receives_on = "soma" if (soma_only or released in _INHIBITORY) else "dend"
+        if released not in self.TRANSMITTERS:
+            raise ValueError(
+                f"population {pre!r} releases {released!r}; known transmitters: "
+                f"{', '.join(sorted(self.TRANSMITTERS))}"
+            )
+
+        template, contacts = self.TRANSMITTERS[released]
+        mechanisms = {
+            name: {**params, "weight": float(contacts)}
+            for name, params in template.items()
+        }
+        overrides = self.config.synapse_overrides.get(f"{pre}->{post}") or {}
+        for name, params in overrides.items():
+            base = mechanisms.get(name, {"weight": float(contacts)})
+            mechanisms[name] = {**base, **params}
+        return mechanisms, [receives_on], contacts
+
     def __call__(self):
-        counts: Dict[str, int] = {}
-        ratios: Dict[str, float] = {}
+        if self.config.output_directory:
+            os.makedirs(self.config.output_directory, exist_ok=True)
+        for path in (self.cells_filepath, self.connections_filepath):
+            if os.path.isfile(path):
+                os.remove(path)
+        counts: dict[str, int] = {}
+        ratios: dict[str, float] = {}
         syn_types = {}
         total_from_counts = 0
         for pop, spec in self.config.populations.items():
@@ -275,7 +649,7 @@ class Generate2DSystem(Component):
             allocated = 0
             for pop, ratio in ratios.items():
                 proportional = residual * ratio / ratio_sum
-                count = int(math.floor(proportional))
+                count = math.floor(proportional)
                 counts[pop] = count
                 allocated += count
                 remainders.append((pop, proportional - count))
@@ -294,15 +668,16 @@ class Generate2DSystem(Component):
 
         populations = list(self.config.populations.keys())
         cell_distributions = {pop: {"2d": counts[pop]} for pop in populations}
-        synapse_flags: Dict[str, Dict[str, bool]] = {post: {} for post in populations}
+        synapse_flags: dict[str, dict[str, bool]] = {post: {} for post in populations}
         target_degrees = {}
+        mean_degree_cfg = self.config.connectivity.mean_degree
+        is_mapping = not isinstance(mean_degree_cfg, (int, float))
         for post in populations:
             for pre in populations:
                 key = f"{pre}->{post}"
                 degree = 0.0
 
-                mean_degree_cfg = self.config.connectivity.mean_degree
-                if isinstance(mean_degree_cfg, dict):
+                if is_mapping:
                     if key in mean_degree_cfg:
                         degree = float(mean_degree_cfg[key])
                     elif "default" in mean_degree_cfg:
@@ -310,7 +685,8 @@ class Generate2DSystem(Component):
                 else:
                     degree = float(mean_degree_cfg)
 
-                synapse_flags[post][pre] = degree > 0.0
+                if degree > 0.0:
+                    synapse_flags[post][pre] = True
                 target_degrees[(pre, post)] = degree
 
         create_neural_h5(
@@ -327,7 +703,7 @@ class Generate2DSystem(Component):
         )
 
         population_ranges = read_population_ranges(str(self.cells_filepath))[0]
-        rng = np.random.default_rng(self.config.random_seed)
+        seed = self.config.random_seed
 
         # generate coordinates
         area_fn = import_object_by_path(self.config.area)
@@ -340,7 +716,10 @@ class Generate2DSystem(Component):
         for pop in populations:
             start, count = population_ranges[pop]
             gids = np.arange(start, start + count, dtype=np.uint32)
-            xs, ys = area_fn(count, rng, **self.config.area_kwargs)
+            rng = StableRandom(seed, "coordinates", pop)
+            xs, ys, interior = area_fn(
+                count, rng, margin=self.config.margin, **self.config.area_kwargs
+            )
             all_xs.append(xs)
             all_ys.append(ys)
             if zmax > zmin:
@@ -367,6 +746,20 @@ class Generate2DSystem(Component):
                 namespace="Generated Coordinates",
                 comm=MPI.COMM_WORLD,
             )
+
+            if self.config.margin > 0.0:
+                write_cell_attributes(
+                    self.cells_filepath,
+                    pop,
+                    {
+                        int(gid): {
+                            "interior": np.asarray([interior[i]], dtype=np.uint8)
+                        }
+                        for i, gid in enumerate(gids)
+                    },
+                    namespace=REGION_NAMESPACE,
+                    comm=MPI.COMM_WORLD,
+                )
 
             coords[pop] = {
                 "gids": gids,
@@ -406,28 +799,62 @@ class Generate2DSystem(Component):
                 if pre_gids.size == 0 or post_gids.size == 0:
                     continue
 
-                diffs = pre_info["xy"][:, None, :] - post_info["xy"][None, :, :]
-                distances = np.linalg.norm(diffs, axis=2).astype(np.float32)
+                length_constant = self.config.connectivity.sigma
+                allow_self = self.config.connectivity.allow_self_connections
 
-                sigma_sq = self.config.connectivity.sigma**2
-                raw_weights = np.exp(-(distances**2) / (2.0 * sigma_sq))
+                def _kernel(
+                    lo: int,
+                    hi: int,
+                    pre_info=pre_info,
+                    post_info=post_info,
+                    length_constant=length_constant,
+                    allow_self=allow_self,
+                    pre=pre,
+                    post=post,
+                ):
+                    diffs = pre_info["xy"][:, None, :] - post_info["xy"][None, lo:hi, :]
+                    d = np.linalg.norm(diffs, axis=2).astype(np.float32)
+                    if self.config.connectivity.kernel == "gaussian":
+                        w = np.exp(-(d**2) / (2.0 * length_constant**2))
+                    else:  # exponential
+                        w = np.exp(-d / length_constant)
+                    if not allow_self and pre == post:
+                        # the diagonal of this chunk, in pre-index coordinates
+                        rows = np.arange(lo, hi)
+                        inside = (rows >= 0) & (rows < w.shape[0])
+                        w[rows[inside], np.arange(hi - lo)[inside]] = 0.0
+                    return d, w
 
-                # amplitude from target degree
-                if not self.config.connectivity.allow_self_connections and pre == post:
-                    diag_mask = ~np.eye(
-                        raw_weights.shape[0], raw_weights.shape[1], dtype=bool
-                    )
-                    weight_sum = np.sum(raw_weights[diag_mask])
-                else:
-                    weight_sum = np.sum(raw_weights)
+                n_post = len(post_gids)
+                chunk = max(1, min(n_post, CONNECTIVITY_CHUNK))
+                weight_sum = 0.0
+                weight_max = 0.0
+                for lo in range(0, n_post, chunk):
+                    block = _kernel(lo, min(lo + chunk, n_post))[1]
+                    weight_sum += float(block.sum())
+                    weight_max = max(weight_max, float(block.max(initial=0.0)))
 
                 if weight_sum > 0:
                     amp = (target_degree * len(post_gids)) / weight_sum
                 else:
                     amp = 0.0
 
+                if amp * weight_max > 1.0:
+                    reachable = weight_sum / (len(post_gids) * weight_max)
+                    raise ValueError(
+                        f"{pre}->{post} asks for a mean in-degree of "
+                        f"{target_degree:g}, which needs a connection "
+                        f"probability of {amp * weight_max:.3g} at the closest "
+                        f"pair. With {len(pre_gids)} presynaptic cells at "
+                        f"sigma={self.config.connectivity.sigma:g} over this area "
+                        f"the most this kernel can deliver is {reachable:.1f}. "
+                        "Raise sigma, add presynaptic cells, shrink the area, or "
+                        "lower the degree"
+                    )
+
                 kernel = {
                     "amplitude": float(amp),
+                    "kernel": str(self.config.connectivity.kernel),
                     "sigma": float(self.config.connectivity.sigma),
                     "allow_self_connections": bool(
                         self.config.connectivity.allow_self_connections
@@ -436,40 +863,14 @@ class Generate2DSystem(Component):
                 if self.config.connectivity.cutoff is not None:
                     kernel["cutoff"] = float(self.config.connectivity.cutoff)
 
-                syn_type = self.config.populations[pre].synapse_type
-                target_sections = ["soma"]
-                if syn_type == "excitatory":
-                    target_sections = ["dend"]
-                    mechanisms = {
-                        "AMPA": {
-                            "e": 0,
-                            "g_unit": 0.0005,
-                            "tau_decay": 3.0,
-                            "tau_rise": 0.5,
-                            "weight": 1.0,
-                        },
-                        "NMDA": {
-                            "e": 0,
-                            "g_unit": 0.0005,
-                            "tau_decay": 80.0,
-                            "tau_rise": 0.5,
-                            "weight": 1.0,
-                        },
-                    }
-                elif syn_type == "inhibitory":
-                    mechanisms = {
-                        "GABA_A": {
-                            "e": -60,
-                            "g_unit": 0.001,
-                            "tau_decay": 6.0,
-                            "tau_rise": 0.3,
-                            "weight": 1.0,
-                        }
-                    }
+                pre_type = self.config.populations[pre].synapse_type
+                mechanisms, target_sections, contacts = self._projection_synapse(
+                    pre, post
+                )
 
                 synapse_config[post][pre] = {
-                    "type": self.config.populations[pre].synapse_type,
-                    "contacts": 1,
+                    "type": pre_type,
+                    "contacts": contacts,
                     "layers": ["2d"],
                     "sections": target_sections,
                     "proportions": [1.0],
@@ -477,74 +878,106 @@ class Generate2DSystem(Component):
                     "kernel": kernel,
                 }
 
-                raw_probs = amp * raw_weights
-                probs = raw_probs.copy()
-
-                if self.config.connectivity.cutoff is not None:
-                    probs = np.where(
-                        probs >= self.config.connectivity.cutoff, probs, 0.0
-                    )
-
-                mask = rng.random(size=probs.shape, dtype=np.float32) < probs
-
-                if not self.config.connectivity.allow_self_connections and pre == post:
-                    diag = np.eye(mask.shape[0], mask.shape[1], dtype=bool)
-                    mask = np.logical_and(mask, ~diag)
-
-                if not mask.any():
-                    fallback_mask = np.zeros_like(mask, dtype=bool)
-                    fallback_probs = raw_probs.copy()
-                    if (
-                        not self.config.connectivity.allow_self_connections
-                        and pre == post
-                    ):
-                        diag_indices = np.diag_indices(fallback_probs.shape[0])
-                        fallback_probs[diag_indices] = -np.inf
-                    flat_index = int(np.argmax(fallback_probs))
-                    fallback_value = fallback_probs.reshape(-1)[flat_index]
-                    if np.isfinite(fallback_value) and fallback_value > 0.0:
-                        fallback_mask.reshape(-1)[flat_index] = True
-                        mask = fallback_mask
+                if target_sections[0] == "soma":
+                    target_sec = 0
+                    target_swc = int(np.uint8(SWCTypesDef.soma))
+                else:
+                    target_sec = 1
+                    target_swc = int(np.uint8(SWCTypesDef.apical))
 
                 pair_edges: dict[
                     int, tuple[np.ndarray, dict[str, dict[str, np.ndarray]]]
                 ] = {}
                 syn_type_index = syn_types[pre]
                 total_edges = 0
+                best = (0.0, -1, -1)  # (probability, pre index, post index)
 
-                for post_idx, post_gid in enumerate(post_gids):
-                    selected = np.where(mask[:, post_idx])[0]
-                    if selected.size == 0:
-                        pair_edges[int(post_gid)] = (
-                            np.zeros(0, dtype=np.uint32),
-                            {
-                                "Connections": {
-                                    "distance": np.zeros(0, dtype=np.float32)
+                draws = StableRandom(seed, "connectivity", pre, post)
+
+                for lo in range(0, n_post, chunk):
+                    hi = min(lo + chunk, n_post)
+                    distances, raw_weights = _kernel(lo, hi)
+                    raw_probs = amp * raw_weights
+                    probs = raw_probs
+                    if self.config.connectivity.cutoff is not None:
+                        probs = np.where(
+                            probs >= self.config.connectivity.cutoff, probs, 0.0
+                        )
+                    block = np.empty(probs.shape, dtype=np.float32)
+                    n_pre_rows = probs.shape[0]
+                    for offset in range(hi - lo):
+                        block[:, offset] = draws.random(
+                            n_pre_rows, at=(lo + offset) * n_pre_rows
+                        )
+                    mask = block < probs
+
+                    if raw_probs.size:
+                        flat = int(np.argmax(raw_probs))
+                        value = float(raw_probs.reshape(-1)[flat])
+                        if value > best[0]:
+                            r, c = divmod(flat, raw_probs.shape[1])
+                            best = (value, r, lo + c)
+
+                    for offset, post_gid in enumerate(post_gids[lo:hi]):
+                        post_idx = offset
+                        selected = np.where(mask[:, post_idx])[0]
+                        if selected.size == 0:
+                            pair_edges[int(post_gid)] = (
+                                np.zeros(0, dtype=np.uint32),
+                                {
+                                    "Connections": {
+                                        "distance": np.zeros(0, dtype=np.float32)
+                                    },
+                                    "Synapses": {
+                                        "syn_id": np.zeros(0, dtype=np.uint32)
+                                    },
                                 },
-                                "Synapses": {"syn_id": np.zeros(0, dtype=np.uint32)},
+                            )
+                            continue
+
+                        selected_pre_gids = pre_gids[selected].astype(np.uint32)
+                        selected_distances = distances[selected, post_idx].astype(
+                            np.float32
+                        )
+                        record = synapses[post][int(post_gid)]
+                        syn_ids = [
+                            record.add(
+                                syn_type_index, float(dist), target_sec, target_swc
+                            )
+                            for dist in selected_distances
+                        ]
+
+                        pair_edges[int(post_gid)] = (
+                            selected_pre_gids,
+                            {
+                                "Connections": {"distance": selected_distances},
+                                "Synapses": {
+                                    "syn_id": np.asarray(syn_ids, dtype=np.uint32)
+                                },
                             },
                         )
-                        continue
+                        total_edges += selected_pre_gids.size
 
-                    selected_pre_gids = pre_gids[selected].astype(np.uint32)
-                    selected_distances = distances[selected, post_idx].astype(
-                        np.float32
+                if total_edges == 0 and best[1] >= 0:
+                    pre_idx, post_idx = best[1], best[2]
+                    post_gid = int(post_gids[post_idx])
+                    d, _ = _kernel(post_idx, post_idx + 1)
+                    dist = float(d[pre_idx, 0])
+                    syn_id = synapses[post][post_gid].add(
+                        syn_type_index, dist, target_sec, target_swc
                     )
-                    syn_ids = []
-                    record = synapses[post][int(post_gid)]
-                    for dist in selected_distances:
-                        syn_ids.append(record.add(syn_type_index, float(dist)))
-
-                    pair_edges[int(post_gid)] = (
-                        selected_pre_gids,
+                    pair_edges[post_gid] = (
+                        np.asarray([pre_gids[pre_idx]], dtype=np.uint32),
                         {
-                            "Connections": {"distance": selected_distances},
+                            "Connections": {
+                                "distance": np.asarray([dist], dtype=np.float32)
+                            },
                             "Synapses": {
-                                "syn_id": np.asarray(syn_ids, dtype=np.uint32)
+                                "syn_id": np.asarray([syn_id], dtype=np.uint32)
                             },
                         },
                     )
-                    total_edges += selected_pre_gids.size
+                    total_edges = 1
 
                 if total_edges == 0:
                     continue
@@ -558,7 +991,6 @@ class Generate2DSystem(Component):
 
         # write synapse attributes
         layer_index = 0
-        swc_type_value = np.uint8(SWCTypesDef.soma)
         for pop in populations:
             cell_dict = {}
             for gid, record in synapses[pop].items():
@@ -566,15 +998,13 @@ class Generate2DSystem(Component):
                     syn_ids = np.asarray(record.syn_ids, dtype=np.uint32)
                     syn_types = np.asarray(record.syn_types, dtype=np.uint8)
                     syn_cdists = np.asarray(record.syn_cdists, dtype=np.float32)
-                    syn_locs = np.zeros_like(syn_ids, dtype=np.float32)
-                    syn_secs = np.zeros_like(syn_ids, dtype=np.int16)
+                    # Mid-section, NOT 0.0. In NEURON the 0 and 1 ends of a
+                    # section are zero-area nodes for which a point process
+                    # has no membrane area to absorb its current
+                    syn_locs = np.full_like(syn_ids, 0.5, dtype=np.float32)
+                    syn_secs = np.asarray(record.syn_secs, dtype=np.int16)
                     syn_layers = np.full(syn_ids.shape, layer_index, dtype=np.uint8)
-                    swc_types = np.full(syn_ids.shape, swc_type_value, dtype=np.uint8)
-
-                    # map excitatory synapses (type 0) to dendrite (section 1, swc type 4)
-                    is_exc = syn_types == 0
-                    syn_secs[is_exc] = 1
-                    swc_types[is_exc] = np.uint8(SWCTypesDef.apical)
+                    swc_types = np.asarray(record.swc_types, dtype=np.uint8)
                 else:
                     syn_ids = np.zeros(0, dtype=np.uint32)
                     syn_types = np.zeros(0, dtype=np.uint8)
@@ -604,11 +1034,15 @@ class Generate2DSystem(Component):
         save_file(
             self.graph_filepath,
             {
+                "version": GRAPH_FORMAT_VERSION,
                 "architecture": {
                     "uuid": str(uuid.uuid4()),
                     "config": {
                         "coordinate_namespace": "Generated Coordinates",
                         "area": list(area_bounds),
+                        "area_shape": str(self.config.area),
+                        "area_kwargs": dict(self.config.area_kwargs),
+                        "margin": float(self.config.margin),
                         "z_range": self.config.z_range,
                         "cell_distributions": {
                             pop: dict(distribution)
@@ -635,23 +1069,6 @@ class Generate2DSystem(Component):
                     }
                 },
                 "synapse_forest": {},
-                "synapses": {
-                    "culture2d": {
-                        "uuid": str(uuid.uuid4()),
-                        "config": {
-                            "cell_types": {
-                                pop: {
-                                    "mechanism": None,
-                                    "synapses": {},
-                                    "synapse_type": self.config.populations[
-                                        pop
-                                    ].synapse_type,
-                                }
-                                for pop in populations
-                            },
-                        },
-                    }
-                },
                 "connections": {
                     "culture2d": {
                         "uuid": str(uuid.uuid4()),
@@ -672,6 +1089,41 @@ class Generate2DSystem(Component):
                 },
             },
         )
+
+        self._write_provenance()
+
+    def _write_provenance(self):
+        if not self.config.output_directory:
+            return
+
+        from livn import __version__ as livn_version
+
+        document = {
+            "generator": f"{type(self).__module__}.{type(self).__name__}",
+            "version": GRAPH_FORMAT_VERSION,
+            "livn": livn_version,
+            "numpy": np.__version__,
+            "connectivity_chunk": CONNECTIVITY_CHUNK,
+            "config": to_dict(self.config),
+            "assumptions": {
+                "EXC->EXC": (
+                    "mean_degree 20 is an assumption, not literature. Moore, "
+                    "Bhumbra, Foster & Beato (2015) constrains EXC->INH (4) and "
+                    "INH->EXC (40) but reports nothing on motoneuron-to-"
+                    "motoneuron connectivity. It is kept because the "
+                    "excitatory-only recordings being fitted are correlated and "
+                    "bursting, which requires some excitatory coupling."
+                ),
+                "EXC->EXC synapse parameters": (
+                    "the cholinergic template (7 release sites, tau_decay 7.0 "
+                    "ms) is the MN->RC measurement, applied here to MN->MN."
+                ),
+            },
+        }
+        with open(
+            os.path.join(self.config.output_directory, "provenance.json"), "w"
+        ) as f:
+            json.dump(document, f, indent=2, sort_keys=True, default=str)
 
     def plot(
         self,
@@ -815,7 +1267,7 @@ class Generate2DSystem(Component):
         if mea:
             mea_path = cells_path.parent / "mea.json"
             if mea_path.exists():
-                with open(mea_path, "r") as f:
+                with open(mea_path) as f:
                     mea = json.load(f)
                 coords = np.asarray(mea.get("electrode_coordinates", []), dtype=float)
                 print(len(coords), " channels")

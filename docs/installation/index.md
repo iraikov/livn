@@ -10,7 +10,7 @@ If you are planning to use supercomputing infrastruture, check out our installat
 
 ## Quick Install
 
-Provides the core functionality to get started (predefined systems and datasets, JAX/brian2 simulations). May be behind the latest development in the main branch.
+Provides the core functionality to get started, including the predefined systems and datasets, and simulation through the built-in `native` backend. May be behind the latest development in the main branch.
 
 ```sh
 uv pip install livn
@@ -18,7 +18,19 @@ uv pip install livn
 
 ## Advanced Setup
 
-All backends and whistles! Required if you are interested in generating your own systems (instead of using the pre-defined ones), or scaling up via MPI using NEURON. 
+All backends and whistles! Required if you are interested in generating your own systems (instead of using the pre-defined ones), or scaling up via MPI using NEURON.
+
+::: warning The NEURON backend is a source install
+There is no `livn[neuron]` on PyPI as the backend needs a compatible MPI (see Prerequisites):
+
+```sh
+git clone https://github.com/livn-org/livn.git
+cd livn
+uv sync --group neuron
+```
+
+Prefer the [`native` backend](/guide/backends#native) to get started and move to NEURON when you need MPI across many ranks, full-morphology cells, or other advanced features.
+:::
 
 ### Prerequisites
 
@@ -36,24 +48,23 @@ apt install -y cmake mpich libmpich-dev libhdf5-mpich-dev hdf5-tools
 brew install hdf5-mpi
 ```
 
-#### neuroh5 (optional)
+#### neuroh5
 
-::: details Install if generating 3D morphological systems
+`neuroh5` is optional. Only the H5-backed [`System`](/guide/concepts/system) reads through it, and only for the MPI-collective scatter reads; without it those fall back to `pyfive`, where every rank reads the whole file. That is correct and fast enough for the culture-scale systems, so install it when you run a large system such as CA1 across many ranks, or when you generate your own:
 
-If you want to generate custom 3D systems with realistic morphology (not common), you will need to compile `neuroh5`. This is **not required** if you download livn's default systems or if you like to generate custom 2D systems.
+```sh
+uv sync --group neuroh5
+```
+
+Generating custom 3D systems with realistic morphology additionally requires the binaries, built as follows:
 
 ```sh
 git clone https://github.com/iraikov/neuroh5.git
 cd neuroh5
 cmake .
 make
-
-# add the neuroh5 binaries to your PATH
 export PATH="/path/to/neuroh5/bin:$PATH"
 ```
-
-:::
-
 
 ### Installation
 
@@ -81,18 +92,10 @@ uv run https://raw.githubusercontent.com/GazzolaLab/MiV-Simulator/refs/heads/mai
 ```
 :::
 
-**Tests**
-
-You may need the following additional dependencies to run all tests:
-
-```sh
-uv pip install pyarrow multiprocess xxhash
-```
-
 ### Resources
 
 - [Paper describing the H5 file format](https://www.biorxiv.org/content/10.1101/2021.11.02.466940v1.full)
-- [h5py](https://docs.h5py.org/en/stable/) and [neuroh5](https://github.com/iraikov/neuroh5)
+- [neuroh5](https://github.com/iraikov/neuroh5)
 - A VS Code extension for opening H5 files: `h5web.vscode-h5web`
 
 

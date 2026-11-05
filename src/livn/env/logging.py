@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import logging
+import contextlib
+import faulthandler
+import os
+import signal
+import sys
 import time
 
-from livn.backend.config import backend
 from livn.types import Env
 from livn.utils import P
-
-logger = logging.getLogger(__name__)
 
 try:
     from tqdm.auto import tqdm as _tqdm
@@ -15,12 +16,27 @@ except Exception:  # pragma: no cover
     _tqdm = None
 
 
+DEFAULT_TICK = 100.0
+
+
+def _interval_from_env(default: float) -> float:
+    """`LIVN_PROGRESS_INTERVAL` in seconds; 0 silences the reporter."""
+    stated = os.environ.get("LIVN_PROGRESS_INTERVAL")
+    if stated in (None, ""):
+        return default
+    try:
+        value = float(stated)
+    except ValueError:
+        return default
+    return value if value > 0 else float("inf")
+
+
 class _NeuronTimingLogger:
     def __init__(
         self,
         env: Env,
         log_interval_sim: float = 10_000.0,
-        log_interval_wall: float = 10.0,
+        log_interval_wall_s: float = 10.0,
         tick_dt: float | None = None,
         progress: bool = True,
     ) -> None:
@@ -28,11 +44,21 @@ class _NeuronTimingLogger:
 
         self._h = h
         self.env = env
-        self.rank = P.rank()
+
+        self.rank = int(env.rank)
+        self.world_rank = P.rank()
+        comm = getattr(env, "comm", None)
+        self._sole_domain = comm is None or P.size(comm=comm) == P.size()
         self.log_interval_sim = float(log_interval_sim)
-        self.log_interval_wall = float(log_interval_wall)
-        self.tick_dt = float(tick_dt) if tick_dt is not None else self.log_interval_sim
-        self.use_tqdm = progress and _tqdm is not None and self.rank == 0
+        self.log_interval_wall_s = _interval_from_env(float(log_interval_wall_s))
+        self.tick_dt = (
+            float(tick_dt)
+            if tick_dt is not None
+            else min(DEFAULT_TICK, self.log_interval_sim)
+        )
+        self.use_tqdm = (
+            progress and _tqdm is not None and self.rank == 0 and self._sole_domain
+        )
 
         now = time.time()
         self._last_log_wall = now
@@ -88,40 +114,75 @@ class _NeuronTimingLogger:
         if not self.use_tqdm:
             return
 
-        duration = getattr(self.env, "duration", None)
+        window = self._current_window()
 
-        if duration is None:
+        if window is None:
             self._close_bar()
             return
 
-        if self._pbar is None or float(duration) != self._bar_duration:
+        start, duration = window
+        if self._pbar is None or (start, duration) != (
+            self._bar_start_t,
+            self._bar_duration,
+        ):
             self._close_bar()
-            self._open_bar(sim_t, duration)
+            self._open_bar(start, duration)
 
         self._update_bar(sim_t)
 
     def update(
         self,
         log_interval_sim: float | None = None,
-        log_interval_wall: float | None = None,
+        log_interval_wall_s: float | None = None,
         tick_dt: float | None = None,
         progress: bool | None = None,
     ) -> None:
         if log_interval_sim is not None:
             self.log_interval_sim = float(log_interval_sim)
-        if log_interval_wall is not None:
-            self.log_interval_wall = float(log_interval_wall)
+        if log_interval_wall_s is not None:
+            self.log_interval_wall_s = float(log_interval_wall_s)
         if tick_dt is not None:
             self.tick_dt = float(tick_dt)
         elif log_interval_sim is not None:
-            # Re-derive default if caller bumped the sim interval but
-            # didn't override tick_dt explicitly.
-            self.tick_dt = self.log_interval_sim
+            self.tick_dt = min(DEFAULT_TICK, self.log_interval_sim)
         if progress is not None:
-            new_use_tqdm = bool(progress) and _tqdm is not None and self.rank == 0
+            new_use_tqdm = (
+                bool(progress)
+                and _tqdm is not None
+                and self.rank == 0
+                and self._sole_domain
+            )
             if not new_use_tqdm:
                 self._close_bar()
             self.use_tqdm = new_use_tqdm
+
+    def _current_window(self) -> tuple[float, float] | None:
+        duration = getattr(self.env, "duration", None)
+        start = getattr(self.env, "t", None)
+        if duration is None or start is None:
+            return None
+        return float(start), float(duration)
+
+    def _progress_line(self, sim_t: float, wt: float) -> str:
+        elapsed = max(wt - self._last_log_wall, 1e-9)
+        rate = (sim_t - self._last_log_sim) / elapsed
+
+        window = self._current_window()
+        line = f"[livn] rank={self.world_rank}"
+        if window is not None:
+            start, duration = window
+            done = min(max(sim_t - start, 0.0), duration)
+            line += f" sim t={done:.0f}/{duration:.0f} ms ({done / duration:.0%})"
+        else:
+            line += f" sim t={sim_t:.0f} ms"
+
+        line += f" at {rate:.2f} ms/s"
+        if window is not None and rate > 0.0:
+            start, duration = window
+            remaining = (start + duration - sim_t) / rate
+            if remaining > 0.0:
+                line += f", ~{remaining / 60.0:.0f} min left"
+        return line
 
     def status(self) -> None:
         h = self._h
@@ -132,12 +193,9 @@ class _NeuronTimingLogger:
 
         if self.rank == 0 and self._pbar is None and sim_t > 0.0:
             sim_due = (sim_t - self._last_log_sim) >= self.log_interval_sim
-            wall_due = (wt - self._last_log_wall) >= self.log_interval_wall
+            wall_due = (wt - self._last_log_wall) >= self.log_interval_wall_s
             if sim_due or wall_due:
-                logger.info(
-                    f"[timing] sim t={sim_t:.2f} ms "
-                    f"(+{wt - self._last_log_wall:.2f} s wall)"
-                )
+                print(self._progress_line(sim_t, wt), file=sys.stderr, flush=True)
                 self._last_log_sim = sim_t
                 self._last_log_wall = wt
 
@@ -151,35 +209,43 @@ class _NeuronTimingLogger:
 def with_progress_logging(
     env: Env,
     log_interval_sim: float = 10_000.0,
-    log_interval_wall: float = 10.0,
+    log_interval_wall_s: float = 10.0,
     tick_dt: float | None = None,
     progress: bool = True,
 ) -> Env:
     """Enable live simulation-time logging on ``env``.
 
     For the NEURON backend this installs a periodic status handler that
-    logs the simulated time and wall time elapsed since the last log
-    line. Logs are emitted at most once per ``log_interval_sim`` ms of
-    simulated time, and at least once per ``log_interval_wall`` seconds
-    of wall-clock time (whichever threshold is crossed first).
+    reports how far into the current ``run()`` this rank has got, at what
+    rate, and when it is due to finish. A line is emitted once
+    ``log_interval_sim`` ms of simulated time or ``log_interval_wall_s``
+    seconds of wall clock have passed, whichever comes first, and goes to
+    stderr so it lands in a batch job's output log.
 
-    ``tick_dt`` controls how often the underlying ``cvode.event``
-    callback fires (in ms of simulated time). When ``None`` it defaults
-    to ``log_interval_sim``.
+    ``LIVN_PROGRESS_INTERVAL`` overrides ``log_interval_wall_s`` in seconds,
+    which is how a scheduled job turns the cadence down (100 workers each
+    reporting every 10 s is a lot of log) or off, with ``0``.
 
-    If `tqdm` is installed and ``progress`` is true, a tqdm progress bar
-    is shown on rank 0 for each ``env.run()``.
+    ``tick_dt`` controls how often the underlying ``cvode.event`` callback
+    fires, in ms of simulated time. It bounds how precisely the wall-clock
+    interval can be honoured, so it defaults to ``DEFAULT_TICK`` rather
+    than to ``log_interval_sim`` -- a tick measured in tens of thousands of
+    simulated ms is hours of wall clock on a real network, and the reporter
+    never wakes.
 
-    For all other backends this is a no-op and the env is returned unchanged.
+    On rank 0 of a run that owns the whole world, and only when `tqdm` is
+    installed and ``progress`` is true, the same handler drives a progress
+    bar instead. A worker holding a subcommunicator (one of many under
+    distwq) reports by line, since interleaved bars are unreadable.
     """
-    if backend() != "neuron":
+    if not hasattr(env, "_h"):
         return env
 
     existing = getattr(env, "_timing_logger", None)
     if isinstance(existing, _NeuronTimingLogger):
         existing.update(
             log_interval_sim=log_interval_sim,
-            log_interval_wall=log_interval_wall,
+            log_interval_wall_s=log_interval_wall_s,
             tick_dt=tick_dt,
             progress=progress,
         )
@@ -188,8 +254,67 @@ def with_progress_logging(
     env._timing_logger = _NeuronTimingLogger(
         env,
         log_interval_sim=log_interval_sim,
-        log_interval_wall=log_interval_wall,
+        log_interval_wall_s=log_interval_wall_s,
         tick_dt=tick_dt,
         progress=progress,
     )
     return env
+
+
+_streams: list = []
+
+
+def enable_diagnostic_logging(
+    every_s: float | None = None,
+    directory: str | None = None,
+    label: str = "livn",
+    rank: int | None = None,
+) -> bool:
+    """Arm periodic and on-demand stack dumps for this process
+
+    Call this before constructing an env, so that a constructor that hangs is
+    covered too.
+
+    Args:
+        every_s: Dump period in seconds. ``None`` or non-positive registers
+            ``SIGUSR1`` but arms no timer.
+        directory: Write dumps to ``<directory>/rank-NNNN.txt`` rather than
+            stderr.
+        label: Names this process in the announcement line
+        rank: Identifies this process in the line and the filename. Defaults
+            to the world rank.
+
+    Returns:
+        Whether the periodic timer was armed; ``SIGUSR1`` is registered either way
+    """
+    faulthandler.enable(file=sys.stderr, all_threads=True)
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(
+            signal.SIGUSR1,
+            lambda *_: faulthandler.dump_traceback(file=sys.stderr, all_threads=True),
+        )
+
+    if every_s is None or every_s <= 0:
+        return False
+
+    if rank is None:
+        rank = P.rank()
+
+    stream = sys.stderr
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+        # The watchdog holds this open for the life of the process, so it cannot
+        # live in a `with` block; it is tracked in `_streams` instead.
+        stream = open(  # noqa: SIM115
+            os.path.join(directory, f"rank-{rank:04d}.txt"), "w", buffering=1
+        )
+        _streams.append(stream)
+
+    print(
+        f"[livn] watchdog {label} rank={rank} pid={os.getpid()} every {every_s:g}s",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    faulthandler.dump_traceback_later(every_s, repeat=True, file=stream, exit=False)
+    return True

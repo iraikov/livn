@@ -1,8 +1,9 @@
 from abc import abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import gymnasium as gym
 import numpy as np
+
 from livn.types import Decoding, Encoding
 
 if TYPE_CHECKING:
@@ -12,7 +13,7 @@ if TYPE_CHECKING:
 class GymnasiumEnv(gym.Env):
     """Gymnasium-compliant wrapper that turns a livn.Env into a gym interface"""
 
-    metadata = {"render_modes": []}
+    metadata: ClassVar[dict[str, list]] = {"render_modes": []}
 
     def __init__(
         self,
@@ -67,9 +68,12 @@ class GymnasiumEnv(gym.Env):
 
     def reset(self, **kwargs):
         # reset neural simulation state unless explicitly opted out
-        if not kwargs.pop("without_clear", False):
-            if self.env is not None and hasattr(self.env, "clear"):
-                self.env.clear()
+        if (
+            not kwargs.pop("without_clear", False)
+            and self.env is not None
+            and hasattr(self.env, "clear")
+        ):
+            self.env.clear()
         if not hasattr(self.decoding, "reset"):
             return None
 
@@ -98,7 +102,8 @@ class GymnasiumEnv(gym.Env):
         pipe = self.decoding
         if hasattr(pipe, "state"):
             pipe.state["io_action"] = np.asarray(action, dtype=np.float32)
-        # encoding can read raw_gym_obs from env.decoding.state["raw_gym_obs"]
+        # an encoding whose __call__ accepts ``decoding=`` is handed it and can read
+        # decoding.state["raw_gym_obs"]
         result = self.env(self.decoding, action, self.encoding)
         if isinstance(result, list) and len(result) == 1:
             return result[0]
@@ -112,8 +117,7 @@ class GymnasiumEnv(gym.Env):
                 self.encoding,
             )
             return {"_async": True, "task_id": task_id}
-        else:
-            return {"_async": False, "action": action}
+        return {"_async": False, "action": action}
 
     def poll_step(self, handle: dict):
         if not handle.get("_async", False):
@@ -191,11 +195,10 @@ class GymStep:
             space.high,
         )
 
-    def __call__(self, env, action, *_):
+    def __call__(self, action, env=None, pipe=None):
+        """Take the action the stage before it decoded, and step the task"""
         if action is None:
             return None
-
-        pipe = getattr(env, "decoding", None)
 
         action = self._clamp_action(action)
 
@@ -239,11 +242,13 @@ class ObsAugmentation:
     def zero_features(self) -> np.ndarray:
         return np.zeros(self.obs_dim, dtype=np.float32)
 
-    def __call__(self, env, obs, *rest):
+    def __call__(self, step, env=None, pipe=None):
+        """Take ``GymStep``'s ``(obs, reward, terminated, truncated, info)``"""
+        if step is None:
+            return None
+        obs, reward, terminated, truncated, info = step
         if obs is None:
             return None
-        reward, terminated, truncated, info = rest
-        pipe = getattr(env, "decoding", None)
         ctx = getattr(pipe, "context", {})
         st = getattr(pipe, "state", {})
         features = self._features(env, ctx, st)

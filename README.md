@@ -27,13 +27,14 @@ pip install livn
 ### Running a simulation
 
 ```python
-from livn import make
+from livn.env import Env
+from livn.system import Monolayer
 
-env = make("EI1")
+env = Env(Monolayer(total_cells=650)).init()
 
 env.apply_model_defaults()
-env.record_spikes()
-env.record_voltage()
+env = env.record_spikes()
+env = env.record_voltage()
 
 it, t, iv, v, *_ = env.run(100)
 
@@ -42,24 +43,16 @@ print("Initial voltages: ", v[:, 0])
 
 ### Backends
 
-livn supports three simulation backends:
+livn supports four simulation backends:
 
 ```sh
-export LIVN_BACKEND=brian2     # default; point-neuron models
+export LIVN_BACKEND=native     # default; ships with livn, no further dependencies
+export LIVN_BACKEND=brian2     # point-neuron models
 export LIVN_BACKEND=diffrax    # JAX-based, differentiable
 export LIVN_BACKEND=neuron     # MPI-parallel, multi-compartment
 ```
 
 See the [documentation](https://livn-org.github.io/livn/guide/backends) for details.
-
-## Predefined systems
-
-| System | Neurons | EXC | INH | MEA channels | Description |
-|--------|---------|-----|-----|-------------|-------------|
-| **EI1** | 10 | 8 | 2 | 1 | Quick prototyping, unit tests |
-| **EI2** | 100 | 80 | 20 | 16 | Development, RL experiments |
-| **EI3** | 1,000 | 800 | 200 | 64 | Medium-scale experiments |
-| **EI4** | 10,000 | 8,000 | 2,000 | 1,024 | Large-scale experiments |
 
 ## Documentation
 

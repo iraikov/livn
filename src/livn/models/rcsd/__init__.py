@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import math
 import os
+from typing import ClassVar
 
-from livn.types import Model
+import numpy as _onp
+
 from livn import types
 from livn.backend import backend
+from livn.types import Model
+from livn.utils import P, is_traced
 
 _USES_JAX = False
 
@@ -17,39 +21,185 @@ else:
     import numpy as np
 
 
+def hold_potential(params: dict) -> float:
+    return float(params.get("V_hold", params["V_rest"]))
+
+
 class ReducedCalciumSomaDendrite(Model):
+    SPIKE_DETECTOR_THRESHOLD = 0.0
+
     def __init__(
         self,
-        input_mode: str | None = None,
+        input_mode: str | tuple[str, ...] | None = None,
         refractory_period: float = 2.0,
-        implicit_inhibition: bool = True,
+        dendrite_offset: float = 60.0,
+        dendrite_orientation: str = "random",
+        dendrite_orientation_seed: int = 20260824,
+        size_cv: float | dict[str, float] = 0.0,
+        size_seed: int = 20260827,
+        celsius: float = 23.0,
+        weight_cv: float | dict[str, float] = 0.0,
+        weight_seed: int = 20260926,
+        opsin: str = "RhO3c",
+        opsin_params: dict[str, float] | None = None,
     ):
-        # Optional override for the underlying neuron's stimulus
-        # interpretation; this is only needed for the JAX
-        # backend that build the compute graph at
-        # compile time
-        if input_mode is not None and input_mode not in {
-            "current_density",
-            "conductance",
-            "current",
-            "irradiance",
-        }:
+        modes = (
+            (input_mode,) if isinstance(input_mode, str) else tuple(input_mode or ())
+        )
+        if input_mode is not None and (
+            not modes
+            or any(
+                mode not in {"current_density", "conductance", "current", "irradiance"}
+                for mode in modes
+            )
+        ):
             raise ValueError(
                 f"Unknown input_mode {input_mode!r}; expected one of "
-                f"'current_density', 'conductance', 'current', 'irradiance'."
+                f"'current_density', 'conductance', 'current', 'irradiance', "
+                "or a tuple of them."
             )
-        self.input_mode = input_mode
+        self.input_mode = (
+            input_mode if input_mode is None or isinstance(input_mode, str) else modes
+        )
         if refractory_period < 0:
             raise ValueError(f"refractory_period must be >= 0, got {refractory_period}")
         self.refractory_period = float(refractory_period)
-        self.implicit_inhibition = bool(implicit_inhibition)
+        self.dendrite_offset = float(dendrite_offset)
+        if dendrite_orientation not in {"random", "aligned"}:
+            raise ValueError(
+                f"Unknown dendrite_orientation {dendrite_orientation!r}; "
+                "expected 'random' (each cell points its own way) or 'aligned' "
+                "(every cell along +x)"
+            )
+        self.dendrite_orientation = dendrite_orientation
+        self.dendrite_orientation_seed = int(dendrite_orientation_seed)
+        self.size_cv = size_cv
+        self.size_seed = int(size_seed)
+        self.celsius = float(celsius)
+        # Lognormal spread of unitary connection strength, mean 1, per
+        # projection ("EXC->EXC") or one value for all; see `weight_scales`
+        self.weight_cv = weight_cv
+        self.weight_seed = int(weight_seed)
+        if opsin not in self.OPSINS:
+            raise ValueError(
+                f"Unknown opsin {opsin!r}; expected one of {', '.join(self.OPSINS)}"
+            )
+        self.opsin = opsin
+        # overrides of the opsin mechanism's parameters, on every cell
+        self.opsin_params = dict(opsin_params) if opsin_params else None
+        if isinstance(weight_cv, dict):
+            bad = {k: v for k, v in weight_cv.items() if float(v) < 0}
+        else:
+            bad = {} if float(weight_cv) >= 0 else {"*": weight_cv}
+        if bad:
+            raise ValueError(f"weight_cv must be >= 0, got {bad}")
+        for population, cv in self._size_cv_map().items():
+            if cv < 0.0:
+                raise ValueError(f"size_cv for {population!r} must be >= 0, got {cv}")
 
-    def ignored_populations(self) -> set[str]:
-        if self.implicit_inhibition:
-            return {"INH"}
-        return set()
+    def _size_cv_map(self) -> dict[str, float]:
+        if isinstance(self.size_cv, dict):
+            return {k: float(v) for k, v in self.size_cv.items()}
+        return {"EXC": float(self.size_cv), "INH": float(self.size_cv)}
+
+    def size_cv_for(self, population: str) -> float:
+        return self._size_cv_map().get(population, 0.0)
+
+    def size_scales(self, population: str, gids, cv: float | None = None):
+        gids = _onp.asarray(gids, dtype=_onp.int64).ravel()
+        cv = self.size_cv_for(population) if cv is None else float(cv)
+        if cv <= 0.0 or gids.size == 0:
+            return _onp.ones(gids.size, dtype=_onp.float64)
+
+        from statistics import NormalDist
+
+        seed = self.size_seed + (0 if population == "EXC" else 1)
+        unit = _onp.clip(P.stable_uniform(gids, seed=seed), 1e-9, 1.0 - 1e-9)
+        normal = NormalDist()
+        z = _onp.array([normal.inv_cdf(float(u)) for u in unit])
+        sigma = math.sqrt(math.log1p(cv * cv))
+        return _onp.exp(sigma * z - 0.5 * sigma * sigma)
+
+    def weight_cv_for(self, projection: str) -> float:
+        if isinstance(self.weight_cv, dict):
+            return float(self.weight_cv.get(projection, 0.0))
+        return float(self.weight_cv)
+
+    def weight_scales(self, projection: str, pre_gid, post_gid, syn_id):
+        """Lognormal multipliers with mean 1 and CV `weight_cv_for(projection)`.
+
+        Drawn from a stable hash of (pre, post, synapse id).
+        """
+        import math
+
+        import numpy as _np
+        from scipy.special import ndtri
+
+        cv = self.weight_cv_for(projection)
+        n = len(pre_gid)
+        if cv <= 0.0 or n == 0:
+            return _np.ones(n, dtype=_np.float64)
+        u64 = _np.uint64
+        seed = self.weight_seed + sum(map(ord, projection))
+        with _np.errstate(over="ignore"):
+            key = (
+                P.stable_hash(_np.asarray(pre_gid, dtype=_np.int64), seed)
+                ^ (
+                    P.stable_hash(_np.asarray(post_gid, dtype=_np.int64), seed + 1)
+                    * u64(3)
+                )
+                ^ (
+                    P.stable_hash(_np.asarray(syn_id, dtype=_np.int64), seed + 2)
+                    * u64(5)
+                )
+            )
+        unit = P.stable_hash(key, seed + 3).astype(_np.float64) / float(1 << 64)
+        unit = _np.clip(unit, 1e-12, 1.0 - 1e-12)
+        sigma = math.sqrt(math.log1p(cv * cv))
+        return _np.exp(sigma * ndtri(unit) - 0.5 * sigma * sigma)
+
+    LEADER_SEED = 20260929
+
+    def leader_units(self, gids):
+        import numpy as _np
+
+        u = P.stable_hash(
+            _np.asarray(gids, dtype=_np.int64), self.weight_seed + self.LEADER_SEED
+        )
+        return u.astype(_np.float64) / float(1 << 64)
+
+    def delay_jitter(self, pre_gid, post_gid, syn_id, sd: float):
+        import numpy as _np
+
+        n = len(pre_gid)
+        if sd <= 0.0 or n == 0:
+            return _np.zeros(n, dtype=_np.float64)
+        u64 = _np.uint64
+        seed = self.weight_seed + self.LEADER_SEED + 7
+        with _np.errstate(over="ignore"):
+            key = (
+                P.stable_hash(_np.asarray(pre_gid, dtype=_np.int64), seed)
+                ^ (
+                    P.stable_hash(_np.asarray(post_gid, dtype=_np.int64), seed + 1)
+                    * u64(3)
+                )
+                ^ (
+                    P.stable_hash(_np.asarray(syn_id, dtype=_np.int64), seed + 2)
+                    * u64(5)
+                )
+            )
+        unit = P.stable_hash(key, seed + 3).astype(_np.float64) / float(1 << 64)
+        return unit * float(sd) * math.sqrt(12.0)
+
+    def _exc_params_name(self) -> str:
+        return "BoothRinzelKiehn-MN-Miles2004"
+
+    def _inh_params_name(self) -> str:
+        return "V1In-Renshaw-InVitro"
 
     def prepare_stimulus(self, stimulus):
+        from livn.stimulus import check_bounds
+
         modes = {
             "extracellular",
             "current",
@@ -62,14 +212,43 @@ class ReducedCalciumSomaDendrite(Model):
                 f"ReducedCalciumSomaDendrite does not support input_mode "
                 f"'{stimulus.input_mode}'. Supported: {modes}"
             )
+        if not stimulus.deferred:
+            check_bounds(
+                stimulus.array,
+                self.stimulus_bounds(stimulus.input_mode),
+                stimulus.input_mode,
+                stimulus.units,
+            )
         return stimulus
 
+    def parameter_groups(self) -> dict:
+        from livn.models.rcsd import leaders
+
+        return {"leaders": leaders.apply}
+
+    def stimulus_bounds(self, input_mode: str) -> tuple[float, float] | None:
+        if input_mode == "extracellular":
+            return (-1000.0, 1000.0)
+        return None
+
+    OPSINS: ClassVar[dict[str, dict]] = {
+        "RhO3c": {"wavelength": 473.0},
+        "ChR2H134R": {
+            "wavelength": 470.0,
+            "variable": "Irradiance",
+            "units": "mW/mm2",
+        },
+    }
+
     def opsin_config(self):
-        return {
-            "mechanism": "RhO3c",
+        config = {
+            "mechanism": self.opsin,
             "sections": ["soma"],
-            "wavelength_nm": 473.0,
+            **self.OPSINS[self.opsin],
         }
+        if self.opsin_params:
+            config["params"] = dict(self.opsin_params)
+        return config
 
     def neuron_opsin_config(self):
         return self.opsin_config()
@@ -81,39 +260,116 @@ class ReducedCalciumSomaDendrite(Model):
         self,
         neuron_coordinates: types.Float[types.Array, "n_coords ixyz=4"],
         population: str | None = None,
+        gids: types.Int[types.Array, " n_coords"] | None = None,
     ) -> types.Float[types.Array, "n_stim_coords ixyz=4"]:
         """
-        Transform neuron coordinates for two-compartment model stimulation
+        Where each section samples the extracellular field.
 
-            gid, x, y, z -> gid, x + pp * L, y, z
+            gid, x, y, z -> gid, x + dx(gid), y + dy(gid), z
+
+        One row per section, interleaved per neuron, so the width follows the
+        population.
+
+        Args:
+            gids: the concrete gid of each row. Needed only when the coordinates
+                are traced (positions under `jax.grad`)
 
         Returns:
-            [2*n_neurons, 4] with interleaved soma/dendrite coordinates
-            soma0, dend0, soma1, dend1, ...
+            [width*n_neurons, 4], `width` sections per neuron:
+            soma0, dend0, axon0.., soma1, dend1, axon1.., ...
         """
-        L = 120.0  # 37.6
-        dx = 0.9 * L
-
         n_neurons = neuron_coordinates.shape[0]
+        immutable = is_traced(neuron_coordinates)
+        xp = np if immutable else _onp
+        if not immutable:
+            neuron_coordinates = _onp.asarray(neuron_coordinates)
+
+        if self.dendrite_orientation == "aligned":
+            dx = xp.full(n_neurons, self.dendrite_offset)
+            dy = xp.zeros(n_neurons)
+        else:
+
+            def draw(gids):
+                return P.stable_uniform(
+                    _onp.asarray(gids),
+                    seed=self.dendrite_orientation_seed,
+                    high=2.0 * math.pi,
+                )
+
+            if immutable:
+                if gids is None:
+                    raise ValueError(
+                        "traced coordinates need the concrete `gids=` of their rows"
+                    )
+                angles = draw(gids).astype(neuron_coordinates.dtype)
+            else:
+                angles = draw(neuron_coordinates[:, 0])
+            dx = self.dendrite_offset * xp.cos(angles)
+            dy = self.dendrite_offset * xp.sin(angles)
 
         dend_coords = neuron_coordinates.copy()
-        if _USES_JAX:
+        if immutable:
             dend_coords = dend_coords.at[:, 1].add(dx)
+            dend_coords = dend_coords.at[:, 2].add(dy)
         else:
             dend_coords[:, 1] += dx
+            dend_coords[:, 2] += dy
 
-        # interleave soma0, dend0, soma1, dend1, ...
-        stacked = np.stack([neuron_coordinates, dend_coords], axis=1)  # [n, 2, 4]
-        interleaved_coords = stacked.reshape(2 * n_neurons, 4)
+        rows = [neuron_coordinates]
+        if self._has_dendrite(population):
+            rows.append(dend_coords)
+        unit = xp.stack([dx, dy], axis=1) / self.dendrite_offset
+        for offset in self._axon_offsets(population):
+            link = neuron_coordinates.copy()
+            step = unit * offset
+            if immutable:
+                link = link.at[:, 1].add(-step[:, 0]).at[:, 2].add(-step[:, 1])
+            else:
+                link[:, 1] -= step[:, 0]
+                link[:, 2] -= step[:, 1]
+            rows.append(link)
 
-        return interleaved_coords
+        width = len(rows)
+        stacked = xp.stack(rows, axis=1)  # [n, width, 4]
+        return stacked.reshape(width * n_neurons, 4)
+
+    def _has_dendrite(self, population: str | None) -> bool:
+        return population != "INH"
+
+    def _axon_offsets(self, population: str | None) -> list[float]:
+        from livn.models.rcsd.neuron.templates import axon as _axon
+
+        name = (
+            self._inh_params_name() if population == "INH" else self._exc_params_name()
+        )
+        return _axon.sampling_offsets(self.params(name))
 
     def recording_coordinates(
         self,
         neuron_coordinates: types.Float[types.Array, "n_coords ixyz=4"],
         population: str | None = None,
+        gids: types.Int[types.Array, " n_coords"] | None = None,
     ) -> types.Float[types.Array, "n_stim_coords ixyz=4"]:
-        return self.stimulus_coordinates(neuron_coordinates, population=population)
+        return self.stimulus_coordinates(
+            neuron_coordinates, population=population, gids=gids
+        )
+
+    def recording_section_names(self, population: str) -> tuple[str, ...]:
+        return (
+            "soma",
+            *(("dend",) if self._has_dendrite(population) else ()),
+            *(f"ais{i}" for i in range(len(self._axon_offsets(population)))),
+        )
+
+    def expand_stimulus_currents(
+        self,
+        currents: types.Float[types.Array, "batch timestep n_neurons"],
+    ) -> types.Float[types.Array, "batch timestep n_stimulus_coords"]:
+        """Interleave [soma_curr, 0, soma_curr, 0, ...] for BRK soma-only drive."""
+        zeros = np.zeros_like(currents)
+        stacked = np.stack([currents, zeros], axis=-1)  # [..., n_neurons, 2]
+        new_shape = (*currents.shape[:-1], currents.shape[-1] * 2)
+        return stacked.reshape(new_shape)
 
     # neuron
 
@@ -121,27 +377,139 @@ class ReducedCalciumSomaDendrite(Model):
         base = {
             "BoothRinzelKiehn-MN": {
                 "Ltotal": 120.0,
-                "dend_alpha_Caconc": 1,
-                "dend_f_Caconc": 0.004,
-                "dend_kCa_Caconc": 8,
-                "e_pas": -62,
-                "global_cm": 2.0,
-                "global_diam": 5.0,
+                "e_pas": -62.0,
                 "pp": 0.1,
-                "soma_alpha_Caconc": 1,
-                "soma_f_Caconc": 0.004,
-                "soma_kCa_Caconc": 8,
-                "cm_ratio": 1.1303897,
-                "dend_g_pas": 6.165833e-05,
-                "dend_gmax_CaL": 1.1316314e-05,
-                "dend_gmax_CaN": 1e-05,
-                "dend_gmax_KCa": 0.0019142649,
-                "gc": 1.108122,
+                "Ra": 190.0,
+                "gc_mS_per_cm2": 8.255338188577891,
+                "cm_ratio": 8.192411084109766,
+                "global_cm": 1.2959372997283936,
+                "global_diam": 8.13117790222168,
+                "soma_g_pas": 0.00014519958335660783,
+                "soma_gmax_Na": 0.10499561578035355,
+                "soma_gmax_K": 0.04515171924361102,
+                "soma_gmax_KCa": 0.00029591686011223015,
+                "soma_gmax_CaN": 0.001067815023922727,
+                "soma_f_Caconc": 0.0010052554136157328,
+                "soma_alpha_Caconc": 0.21016412395712364,
+                "soma_kCa_Caconc": 1.5283260741327587,
+                "dend_g_pas": 1.39040483614949e-05,
+                "dend_gmax_CaL": 1e-05,
+                "dend_gmax_CaN": 0.00028807198690005147,
+                "dend_gmax_KCa": 0.00023696468003479583,
+                "dend_f_Caconc": 0.0011954806290105971,
+                "dend_alpha_Caconc": 0.6776084695609715,
+                "dend_kCa_Caconc": 3.3313010601193564,
+                "axon_segments": 5.0,
+                "axon_segment_length": 30.0,
+                "axon_diam": 2.5669692667650583,
+                "axon_Ra": 70.0,
+                "axon_cm": 0.07990137878575652,
+                "axon_gmax_Na_ratio": 1.0,
+                "axon_gmax_K": 0.3,
+                "axon_g_pas": 5.1745027014177245e-05,
+                "V_hold": -60.0,
+                "V_rest": -53.0,
+                "V_threshold": -37.0,
+            },
+            "BoothRinzelKiehn-MN-v2": {
+                "Ltotal": 120.0,
+                "e_pas": -62.0,
+                "pp": 0.1,
+                "Ra": 190.0,
+                "gc_mS_per_cm2": 5.977336484321611,
+                "cm_ratio": 8.629566159318266,
+                "global_cm": 0.8999999761581421,
+                "global_diam": 5.887437343597412,
+                "soma_g_pas": 7.584103831794137e-05,
+                "soma_gmax_Na": 0.2678287625312805,
+                "soma_gmax_K": 0.0184348523149869,
+                "soma_gmax_KCa": 0.005346261924514746,
+                "soma_gmax_CaN": 3.99317953058386e-05,
+                "soma_f_Caconc": 0.0010460265169067887,
+                "soma_alpha_Caconc": 0.1999999928705826,
+                "soma_kCa_Caconc": 1.0,
+                "dend_g_pas": 1e-05,
+                "dend_gmax_CaL": 1.4611178597834319e-05,
+                "dend_gmax_CaN": 0.00017915970839678846,
+                "dend_gmax_KCa": 0.002108731761656938,
+                "dend_f_Caconc": 0.00642172580623691,
+                "dend_alpha_Caconc": 0.29306756876935247,
+                "dend_kCa_Caconc": 5.118716103286291,
+                "axon_segments": 5.0,
+                "axon_segment_length": 30.0,
+                "axon_diam": 2.8238298892974854,
+                "axon_Ra": 70.0,
+                "axon_cm": 0.13383914666265867,
+                "axon_gmax_Na_ratio": 0.22069636509544605,
+                "axon_gmax_K": 0.3,
+                "axon_g_pas": 1.9995308811205503e-05,
+                "V_hold": -60.0,
+                "V_rest": -53.0,
+                "V_threshold": -37.0,
+            },
+            "BoothRinzelKiehn-MN-Miles2004": {
+                "Ltotal": 120.0,
+                "e_pas": -62.0,
+                "pp": 0.1,
+                "Ra": 190.0,
+                "gc_mS_per_cm2": 4.637599126947166,
+                "cm_ratio": 8.19297553505838,
+                "global_cm": 1.169988751411438,
+                "global_diam": 4.567849636077881,
+                "Nas_s_floor": 0.5514906048774719,
+                "Nas_s_on": 1.0,
+                "Nas_s_speed": 4.898720591106814,
+                "V_hold": -60.0,
+                "V_rest": -53.0,
+                "V_threshold": -37.0,
+                "axon_Ra": 70.0,
+                "axon_cm": 0.07586215027306738,
+                "axon_diam": 3.031427343475014,
+                "axon_g_pas": 1.1356747827642139e-06,
+                "axon_gmax_K": 0.3,
+                "axon_gmax_Na_ratio": 0.47127913493042084,
+                "axon_segment_length": 30.0,
+                "axon_segments": 5.0,
+                "dend_alpha_Caconc": 0.7256314617735905,
+                "dend_f_Caconc": 0.013908888545727159,
+                "dend_g_pas": 0.00010914364106422381,
+                "dend_gmax_CaL": 1.2057488779728905e-05,
+                "dend_gmax_CaN": 0.001,
+                "dend_gmax_KCa": 0.00037917528102836403,
+                "dend_kCa_Caconc": 4.875892081486292,
+                "soma_alpha_Caconc": 1.880340758062224,
+                "soma_f_Caconc": 0.014054795335360627,
                 "soma_g_pas": 1e-05,
-                "soma_gmax_CaN": 0.0032349424,
-                "soma_gmax_K": 0.10458818,
-                "soma_gmax_KCa": 0.005655824,
-                "soma_gmax_Na": 0.11399703,
+                "soma_gmax_CaN": 0.029999998564600408,
+                "soma_gmax_K": 0.1077550770434866,
+                "soma_gmax_KCa": 0.0015344227680871788,
+                "soma_gmax_Na": 0.2980661988258362,
+                "soma_kCa_Caconc": 1.6267324258733167,
+            },
+            "BoothRinzelKiehn-MN-v1": {
+                "Ltotal": 120.0,
+                "e_pas": -62.0,
+                "pp": 0.1,
+                "cm_ratio": 1.777068615934255,
+                "dend_alpha_Caconc": 4.127872667411456,
+                "dend_f_Caconc": 0.001348028244331323,
+                "dend_g_pas": 4.429519140261562e-05,
+                "dend_gmax_CaL": 1.3888775426905302e-05,
+                "dend_gmax_CaN": 0.001,
+                "dend_gmax_KCa": 0.0004750438852334796,
+                "dend_kCa_Caconc": 15.900063160386765,
+                "gc_mS_per_cm2": 7.206964498910834,
+                "global_cm": 1.0312566757202148,
+                "global_diam": 7.0965752601623535,
+                "soma_alpha_Caconc": 3.2002168327027687,
+                "soma_f_Caconc": 0.013447929809072348,
+                "soma_g_pas": 9.302226751616419e-05,
+                "soma_gmax_CaN": 0.0003060516904561799,
+                "soma_gmax_K": 0.06444230715646704,
+                "soma_gmax_KCa": 0.001865702157561832,
+                "soma_gmax_Na": 0.16667339205741882,
+                "soma_kCa_Caconc": 1.0,
+                "V_hold": -60.0,
                 "V_rest": -57.4,
                 "V_threshold": -37.0,
             },
@@ -153,7 +521,7 @@ class ReducedCalciumSomaDendrite(Model):
                 "dend_g_pas": 0.0004252658982295543,
                 "dend_gmax_Ca": 0.8048859238624573,
                 "dend_gmax_KCa": 1.0,
-                "gc": 23.3135986328125,
+                "gc_mS_per_cm2": 23.3135986328125,
                 "pp": 0.10000000149011612,
                 "soma_g_pas": 0.0016516740433871746,
                 "soma_gmax_K": 0.0010000000474974513,
@@ -164,6 +532,48 @@ class ReducedCalciumSomaDendrite(Model):
                 "ic_constant": 0.013448839558146165,
                 "V_rest": -60.0,
                 "V_threshold": -37.0,
+            },
+            "V1In-Renshaw-Perry": {
+                "global_diam": 15.670801162719727,
+                "global_cm": 1.0314580202102661,
+                "e_pas": -74.01708221435547,
+                "soma_g_pas": 2.9999999242136255e-05,
+                "soma_gmax_Na": 0.050526563078165054,
+                "soma_gmax_K": 0.10332200676202774,
+                "soma_gmax_Ka": 0.019093167036771774,
+                "soma_gmax_KCa": 0.002753025765930022,
+                "soma_gmax_CaN": 0.009249742142856121,
+                "soma_f_Caconc": 0.012550535520847662,
+                "soma_alpha_Caconc": 1.0873581573352384,
+                "soma_kCa_Caconc": 5.057104716106808,
+                "V_hold": -60.0,
+                "V_rest": -50.5,
+                "V_threshold": -30.8,
+            },
+            "V1In-Renshaw-InVitro": {
+                "global_diam": 24.801532745361328,
+                "global_cm": 1.0757436752319336,
+                "e_pas": -69.2257080078125,
+                "soma_g_pas": 0.00011933463247260079,
+                "soma_gmax_Na": 0.13920024037361145,
+                "soma_gmax_K": 0.14060243964195251,
+                "soma_gmax_Ka": 0.0,
+                "soma_gmax_KCa": 0.00033676564130083654,
+                "soma_gmax_CaN": 0.007877439260482788,
+                "soma_f_Caconc": 0.008864013430715868,
+                "soma_alpha_Caconc": 5.0000001782354415,
+                "soma_kCa_Caconc": 6.199637067638542,
+                "axon_segments": 5.0,
+                "axon_segment_length": 30.0,
+                "axon_diam": 1.5779502391815186,
+                "axon_Ra": 70.0,
+                "axon_cm": 1.0,
+                "axon_gmax_Na_ratio": 0.6172392336752061,
+                "axon_gmax_K": 0.3,
+                "axon_g_pas": 8.444644718803868e-06,
+                "V_hold": -60.0,
+                "V_rest": -60.0,
+                "V_threshold": -50.0,
             },
         }[name]
         if self.input_mode is not None:
@@ -179,6 +589,221 @@ class ReducedCalciumSomaDendrite(Model):
     def neuron_refractory_period(self) -> float:
         return self.refractory_period
 
+    def neuron_celsius(self) -> float:
+        return self.celsius
+
+    def section_name(self, population: str, section: str) -> str:
+        if section in ("soma", "axon"):
+            return section
+        return "dend"
+
+    def cell_types(self) -> dict[str, tuple[str, str]]:
+        return {
+            "EXC": ("BoothRinzelKiehn", self._exc_params_name()),
+            "INH": ("V1In", self._inh_params_name()),
+        }
+
+    def recording_extent(self, population: str | None = None) -> float:
+        """Spatial separation of a cell's current sink and source."""
+        types = self.cell_types()
+        if population is None:
+            return max(self.recording_extent(p) for p in types)
+        _cls, name = types[population]
+        params = self.params(name)
+        return float(params.get("Ltotal") or params["global_diam"])
+
+    EXTRACELLULAR_PROFILE: ClassVar[dict] = {
+        "distance": (
+            0.0,
+            2.5,
+            5.0,
+            7.5,
+            10.0,
+            12.5,
+            15.0,
+            17.5,
+            20.0,
+            22.5,
+            25.0,
+            27.5,
+            30.0,
+            32.5,
+            35.0,
+            37.5,
+            40.0,
+            42.5,
+            45.0,
+            47.5,
+            50.0,
+            52.5,
+            55.0,
+            57.5,
+            60.0,
+            62.5,
+            65.0,
+            67.5,
+            70.0,
+            72.5,
+            75.0,
+            77.5,
+            80.0,
+            82.5,
+            85.0,
+            87.5,
+            90.0,
+            92.5,
+            95.0,
+            97.5,
+            100.0,
+            102.5,
+            105.0,
+            107.5,
+            110.0,
+            112.5,
+            115.0,
+            117.5,
+            120.0,
+            122.5,
+            125.0,
+            127.5,
+            130.0,
+            132.5,
+            135.0,
+            137.5,
+            140.0,
+            142.5,
+            145.0,
+            147.5,
+            150.0,
+        ),
+        "trough_uV": (
+            105.4806,
+            104.6938,
+            100.6306,
+            90.2717,
+            77.4668,
+            66.9607,
+            58.2032,
+            49.5911,
+            41.7365,
+            35.3228,
+            30.23,
+            26.175,
+            22.987,
+            20.4965,
+            18.7283,
+            17.6295,
+            16.9636,
+            16.5519,
+            16.06,
+            15.2575,
+            14.3559,
+            13.593,
+            13.0263,
+            12.6491,
+            12.434,
+            12.3448,
+            12.2437,
+            11.9235,
+            11.43,
+            10.938,
+            10.416,
+            9.7817,
+            9.1249,
+            8.5384,
+            8.0388,
+            7.6175,
+            7.2628,
+            6.9666,
+            6.7232,
+            6.5299,
+            6.3809,
+            6.2586,
+            6.1019,
+            5.8455,
+            5.5514,
+            5.2814,
+            5.0456,
+            4.842,
+            4.6673,
+            4.5189,
+            4.3968,
+            4.3005,
+            4.23,
+            4.1761,
+            4.0877,
+            3.9108,
+            3.6984,
+            3.5011,
+            3.3257,
+            3.1689,
+            3.0272,
+        ),
+    }
+    EXTRACELLULAR_AMPLITUDE: ClassVar[dict] = {"EXC": 1.0, "INH": 0.1501821543146104}
+
+    def extracellular_profile(self) -> dict:
+        return {k: list(v) for k, v in self.EXTRACELLULAR_PROFILE.items()}
+
+    def extracellular_amplitude(self, population: str | None = None) -> float:
+        if population is None:
+            return 1.0
+        if population in self.EXTRACELLULAR_AMPLITUDE:
+            return float(self.EXTRACELLULAR_AMPLITUDE[population])
+        return self.recording_amplitude(population)
+
+    def recording_amplitude(self, population: str | None = None) -> float:
+        """Extent relative to the largest population's."""
+        if population is None:
+            return 1.0
+        widest = self.recording_extent(None)
+        return self.recording_extent(population) / widest if widest else 1.0
+
+    def neuron_cells(self):
+        from livn.backend.neuron.cells import ReducedCell
+        from livn.models.rcsd.neuron.templates.BRK import BRK
+        from livn.models.rcsd.neuron.templates.V1In import V1In
+
+        brk_params = self.params(self._exc_params_name())
+        inh_params = self.params(self._inh_params_name())
+
+        def scaled(params, population, gid):
+            """`params` with the cell's own size factor folded into its diameter."""
+            if gid is None or self.size_cv_for(population) <= 0.0:
+                return params
+            scale = float(self.size_scales(population, [gid])[0])
+            out = dict(params)
+            for key in ("global_diam", "axon_diam"):
+                if params.get(key) is not None:
+                    out[key] = float(params[key]) * scale
+            return out
+
+        def make_exc(morphology=None, gid=None):
+            params = scaled(brk_params, "EXC", gid)
+            cell = BRK({"BoothRinzelKiehn": params})
+            return ReducedCell(
+                cell,
+                threshold=self.SPIKE_DETECTOR_THRESHOLD,
+                v_rest=hold_potential(params),
+                soma_type=self.section_name("EXC", "soma"),
+                dend_type=self.section_name("EXC", "dend"),
+                spike_section=cell.axon[-1] if cell.axon else None,
+            )
+
+        def make_inh(morphology=None, gid=None):
+            params = scaled(inh_params, "INH", gid)
+            cell = V1In(params)
+            return ReducedCell(
+                cell,
+                threshold=self.SPIKE_DETECTOR_THRESHOLD,
+                v_rest=hold_potential(params),
+                soma_type=self.section_name("INH", "soma"),
+                dend_type=self.section_name("INH", "dend"),
+                spike_section=cell.axon[-1] if cell.axon else None,
+            )
+
+        return {"EXC": make_exc, "INH": make_inh}
+
     def neuron_celltypes(self, celltypes):
         if "EXC" in celltypes:
             celltypes["EXC"]["template class"] = (
@@ -186,17 +811,15 @@ class ReducedCalciumSomaDendrite(Model):
             )
             celltypes["EXC"]["template"] = "@" + celltypes["EXC"]["template class"]
             celltypes["EXC"]["mechanism"] = {
-                "BoothRinzelKiehn": self.params("BoothRinzelKiehn-MN")
+                "BoothRinzelKiehn": self.params(self._exc_params_name())
             }
 
         if "INH" in celltypes:
             celltypes["INH"]["template class"] = (
-                "livn.models.rcsd.neuron.templates.PRN.PRN"
+                "livn.models.rcsd.neuron.templates.V1In.V1In"
             )
             celltypes["INH"]["template"] = "@" + celltypes["INH"]["template class"]
-            celltypes["INH"]["mechanism"] = {
-                "PinskyRinzel": self.params("PinskyRinzel-PVBC")
-            }
+            celltypes["INH"]["mechanism"] = self.params(self._inh_params_name())
 
     def neuron_synapse_mechanisms(self):
         return {
@@ -236,12 +859,14 @@ class ReducedCalciumSomaDendrite(Model):
             },
             "StdpLinExp2Syn": {
                 "mech_file": "stdp_lin_exp2syn.mod",
-                "mech_params": ["tau_rise", "tau_decay", "e"],
+                "mech_params": ["tau_rise", "tau_decay", "e", "U", "tau_rec"],
                 "netcon_params": {
                     "weight": 0,
                     "g_unit": 1,
                     "w_plastic": 2,
                     "last_int": 3,
+                    "R": 4,
+                    "tlast": 5,
                 },
                 "netcon_state": {},
             },
@@ -255,12 +880,16 @@ class ReducedCalciumSomaDendrite(Model):
                     "Kd",
                     "gamma",
                     "vshift",
+                    "U",
+                    "tau_rec",
                 ],
                 "netcon_params": {
                     "weight": 0,
                     "g_unit": 1,
                     "w_plastic": 2,
                     "last_int": 3,
+                    "R": 4,
+                    "tlast": 5,
                 },
                 "netcon_state": {},
             },
@@ -326,10 +955,49 @@ class ReducedCalciumSomaDendrite(Model):
             "INH": {"StdpLinExp2SynInh"},
         }
 
-    def neuron_noise_mechanism(self, section):
+    def neuron_noise_mechanism(self, section, gid=None, index=None, seed=None):
         from neuron import h
 
-        return h.Gfluct3(section), None
+        fluct = h.Gfluct3(section)
+        if gid is not None:
+            fluct.noiseFromRandom123(
+                int(gid) + 1, int(index or 0) + 1, int(seed if seed is not None else 0)
+            )
+        return fluct, None
+
+    NOISE_DENSITY_SCALING = False
+    NOISE_REFERENCE_POPULATION = "EXC"
+    """Whose compartments define the reference density."""
+
+    def noise_compartment_area(self, population: str, role: str) -> float:
+        """Membrane area of the compartment a background channel lands on."""
+        import math
+
+        _cls, name = self.cell_types()[population]
+        params = self.params(name)
+        diam = float(params["global_diam"])
+        total = params.get("Ltotal")
+        if not total:
+            # V1In geometry: one segment with L = diam
+            return math.pi * diam * diam
+        pp = float(params.get("pp", 0.1))
+        length = pp * float(total) if role == "soma" else (1.0 - pp) * float(total)
+        return math.pi * diam * length
+
+    def noise_cell_area(self, population: str) -> float:
+        """Whole-cell membrane area"""
+        roles = ("soma", "dend")
+        areas = {self.noise_compartment_area(population, r) for r in roles}
+        return float(sum(areas))
+
+    def noise_conductance_scale(self, population: str, role: str) -> float:
+        """What to multiply a background conductance by, for either channel."""
+        if not self.NOISE_DENSITY_SCALING:
+            return 1.0
+        reference = self.noise_cell_area(self.NOISE_REFERENCE_POPULATION)
+        if not reference:
+            return 1.0
+        return self.noise_cell_area(population) / reference
 
     def neuron_noise_configure(
         self,
@@ -349,22 +1017,34 @@ class ReducedCalciumSomaDendrite(Model):
 
         sec_name = mechanism.get_segment().sec.name()
         is_soma = "soma" in sec_name
+        is_axon = "ais" in sec_name
 
         mechanism.tau_e = tau_e
         mechanism.tau_i = tau_i
         mechanism.E_e = E_e
         mechanism.E_i = E_i
 
-        if is_soma:
-            # inhibition only
+        if is_axon:
+            mechanism.std_e = 0
+            mechanism.g_e0 = 0
+            mechanism.std_i = 0
+            mechanism.g_i0 = 0
+        elif is_soma and population == "INH":
+            # The V1In Renshaw INH cell is single-compartment, so it carries both
+            mechanism.std_e = std_e
+            mechanism.g_e0 = g_e0 * self.noise_conductance_scale(population, "dend")
+            mechanism.std_i = std_i
+            mechanism.g_i0 = g_i0 * self.noise_conductance_scale(population, "soma")
+        elif is_soma:
+            # two-compartment EXC: inhibition on the soma
             mechanism.std_e = 0
             mechanism.g_e0 = 0
             mechanism.std_i = std_i
-            mechanism.g_i0 = g_i0
+            mechanism.g_i0 = g_i0 * self.noise_conductance_scale(population, "soma")
         else:
-            # excitation only
+            # two-compartment EXC: excitation on the dendrite
             mechanism.std_e = std_e
-            mechanism.g_e0 = g_e0
+            mechanism.g_e0 = g_e0 * self.noise_conductance_scale(population, "dend")
             mechanism.std_i = 0
             mechanism.g_i0 = 0
 
@@ -404,14 +1084,6 @@ class ReducedCalciumSomaDendrite(Model):
                 "tau_e": 33.00786209106445,
                 "tau_i": 28.50772476196289,
             },
-            "E1": {
-                "g_e0": 1.506250023841858,
-                "g_i0": 0.7896875143051147,
-                "std_e": 0.37934374809265137,
-                "std_i": 0.1980062574148178,
-                "tau_e": 17.818750381469727,
-                "tau_i": 14.5625,
-            },
             "EI2": {
                 "g_e0": 3.409418821334839,
                 "g_i0": 1.0573457479476929,
@@ -420,75 +1092,160 @@ class ReducedCalciumSomaDendrite(Model):
                 "tau_e": 31.219661712646484,
                 "tau_i": 16.700607299804688,
             },
-            "E2": {
-                "g_e0": 1.506250023841858,
-                "g_i0": 0.7896875143051147,
-                "std_e": 0.37934374809265137,
-                "std_i": 0.1980062574148178,
-                "tau_e": 17.818750381469727,
-                "tau_i": 14.5625,
-            },
             "EI3": {},
-            "E3": {},
             "EI4": {},
-            "E4": {},
-        }[system.replace("I", "") if self.implicit_inhibition else system]
+        }[system]
 
     def neuron_default_weights(self, system: str):
         return {
             "EI1": {
-                "EXC_EXC-hillock-AMPA-weight": 0.0010000000254350994,
-                "EXC_EXC-hillock-NMDA-weight": 0.37764625228307414,
-                "EXC_INH-hillock-AMPA-weight": 2.9091933347646908,
-                "EXC_INH-hillock-NMDA-weight": 0.0010000000254350994,
-                "INH_EXC-soma-GABA_A-weight": 9.406616405134113,
+                "EXC_EXC-dend-AMPA-weight": 0.0010000000254350994,
+                "EXC_EXC-dend-NMDA-weight": 0.37764625228307414,
+                "INH_EXC-dend-AMPA-weight": 2.9091933347646908,
+                "INH_EXC-dend-NMDA-weight": 0.0010000000254350994,
+                "EXC_INH-soma-GABA_A-weight": 9.406616405134113,
                 "INH_INH-soma-GABA_A-weight": 8.710510071227473,
             },
-            "E1": {
-                "EXC_EXC-hillock-AMPA-weight": 6.662631778468774,
-                "EXC_EXC-hillock-NMDA-weight": 0.08212027818954581,
-            },
             "EI2": {
-                "EXC_EXC-hillock-AMPA-weight": 0.8598201979147386,
-                "EXC_EXC-hillock-NMDA-weight": 1.2337499089211241,
-                "EXC_INH-hillock-AMPA-weight": 1.1851855878120792,
-                "EXC_INH-hillock-NMDA-weight": 0.056837208512839466,
-                "INH_EXC-soma-GABA_A-weight": 1.5785464331652075,
+                "EXC_EXC-dend-AMPA-weight": 0.8598201979147386,
+                "EXC_EXC-dend-NMDA-weight": 1.2337499089211241,
+                "INH_EXC-dend-AMPA-weight": 1.1851855878120792,
+                "INH_EXC-dend-NMDA-weight": 0.056837208512839466,
+                "EXC_INH-soma-GABA_A-weight": 1.5785464331652075,
                 "INH_INH-soma-GABA_A-weight": 4.262910407764182,
             },
-            "E2": {
-                "EXC_EXC-hillock-AMPA-weight": 6.662631778468774,
-                "EXC_EXC-hillock-NMDA-weight": 0.08212027818954581,
-            },
             "EI3": {},
-            "E3": {},
             "EI4": {},
-            "E4": {},
-        }[system.replace("I", "") if self.implicit_inhibition else system]
+        }[system]
+
+    # native
+
+    def native_default_noise(self, system: str):
+        return self.neuron_default_noise(system)
+
+    def native_default_weights(self, system: str):
+        return self.neuron_default_weights(system)
 
     # diffrax
 
     def diffrax_module(self, env, key):
         from livn.models.rcsd.diffrax.culture import MotoneuronCulture
 
+        params = self.params(self._exc_params_name())
+        if self.opsin != "RhO3c":
+            params = {
+                **params,
+                "opsin": self.opsin,
+                "opsin_params": self.opsin_params or {},
+                "opsin_celsius": self.celsius,
+            }
         return MotoneuronCulture(
-            num_neurons=len(env.active_gids()),
-            params=self.params("BoothRinzelKiehn-MN"),
+            num_neurons=len(env.simulated_gids(everywhere=True)),
+            params=params,
             key=key,
         )
 
     # brian2
 
-    def _brk_equations(self, offset, params):
+    def _brian2_synapse_block(self, suffix: str, v: str, area_cm2: float) -> str:
+        s = suffix
+        # synaptic conductance in uS, voltage in mV: g * V is nA -> mA/cm2
+        syn_factor = 1e-6 / area_cm2
+
+        return f"""
+        # --- Synaptic conductances (dual-exponential, in uS) ---
+        dA_ampa{s}/dt = -A_ampa{s} / (tau_rise_ampa{s} * ms) : 1
+        dB_ampa{s}/dt = -B_ampa{s} / (tau_decay_ampa{s} * ms) : 1
+        dA_nmda{s}/dt = -A_nmda{s} / (tau_rise_nmda{s} * ms) : 1
+        dB_nmda{s}/dt = -B_nmda{s} / (tau_decay_nmda{s} * ms) : 1
+        dA_gaba_a{s}/dt = -A_gaba_a{s} / (tau_rise_gaba_a{s} * ms) : 1
+        dB_gaba_a{s}/dt = -B_gaba_a{s} / (tau_decay_gaba_a{s} * ms) : 1
+        dA_gaba_b{s}/dt = -A_gaba_b{s} / (tau_rise_gaba_b{s} * ms) : 1
+        dB_gaba_b{s}/dt = -B_gaba_b{s} / (tau_decay_gaba_b{s} * ms) : 1
+
+        g_ampa{s} = B_ampa{s} - A_ampa{s} : 1
+        g_nmda{s} = B_nmda{s} - A_nmda{s} : 1
+        g_gaba_a{s} = B_gaba_a{s} - A_gaba_a{s} : 1
+        g_gaba_b{s} = B_gaba_b{s} - A_gaba_b{s} : 1
+
+        # NMDA Mg2+ block (Jahr & Stevens)
+        mgblock{s} = 1.0 / (1.0 + exp(nmda_gamma{s} * -({v} + nmda_vshift{s})) * (nmda_mg{s} / nmda_Kd{s})) : 1
+        nmda_mg{s} : 1
+        nmda_Kd{s} : 1
+        nmda_gamma{s} : 1
+        nmda_vshift{s} : 1
+
+        # Synaptic time constants (set per projection during init)
+        tau_rise_ampa{s} : 1
+        tau_decay_ampa{s} : 1
+        tau_rise_nmda{s} : 1
+        tau_decay_nmda{s} : 1
+        tau_rise_gaba_a{s} : 1
+        tau_decay_gaba_a{s} : 1
+        tau_rise_gaba_b{s} : 1
+        tau_decay_gaba_b{s} : 1
+
+        # Synaptic reversal potentials
+        e_ampa{s} : 1
+        e_nmda{s} : 1
+        e_gaba_a{s} : 1
+        e_gaba_b{s} : 1
+
+        # Synaptic current (mA/cm2, sign: negative = inward = depolarizing for exc)
+        I_syn_ampa{s} = g_ampa{s} * ({v} - e_ampa{s}) * {syn_factor} : 1
+        I_syn_nmda{s} = g_nmda{s} * mgblock{s} * ({v} - e_nmda{s}) * {syn_factor} : 1
+        I_syn_gaba_a{s} = g_gaba_a{s} * ({v} - e_gaba_a{s}) * {syn_factor} : 1
+        I_syn_gaba_b{s} = g_gaba_b{s} * ({v} - e_gaba_b{s}) * {syn_factor} : 1
+        I_syn{s} = -(I_syn_ampa{s} + I_syn_nmda{s} + I_syn_gaba_a{s} + I_syn_gaba_b{s}) : 1
+
+        # --- STDP learning signal (excitatory rule, shared across connections) ---
+        exc_ltd{s} = int({v} > theta_ltd_exc) * (1.0 / (1.0 + exp(clip(-({v} - half_ltd_exc) * log(slope_exc), -500, 500)))) : 1
+        exc_ltp{s} = int({v} > theta_ltp_exc) * (1.0 / (1.0 + exp(clip(-({v} - half_ltp_exc) * log(slope_exc), -500, 500)))) : 1
+        sig_sat_exc{s} = 2.0 / (1.0 + exp(clip(-(-A_ltd_exc * exc_ltd{s} + A_ltp_exc * 2.0 * exc_ltp{s}) / (learning_tau_exc + 1e-20) * log(slope_exc), -500, 500))) - 1.0 : 1
+        dlearning_w_exc{s}/dt = -learning_w_exc{s} / (4.0 * ms) + plasticity_on * sig_sat_exc{s} / (125.0 * ms) : 1
+        dlearn_int_exc{s}/dt = learning_w_exc{s} / ms : 1
+
+        # --- STDP learning signal (inhibitory rule, shared across connections) ---
+        inh_ltd{s} = int({v} < theta_ltd_inh) * (1.0 / (1.0 + exp(clip(-({v} - half_ltd_inh) * log(slope_inh), -500, 500)))) : 1
+        inh_ltp{s} = int({v} < theta_ltp_inh) * (1.0 / (1.0 + exp(clip(-({v} - half_ltp_inh) * log(slope_inh), -500, 500)))) : 1
+        sig_sat_inh{s} = 2.0 / (1.0 + exp(clip(-(-A_ltd_inh * inh_ltd{s} + A_ltp_inh * 2.0 * inh_ltp{s}) / (learning_tau_inh + 1e-20) * log(slope_inh), -500, 500))) - 1.0 : 1
+        dlearning_w_inh{s}/dt = -learning_w_inh{s} / ms + plasticity_on * sig_sat_inh{s} / (125.0 * ms) : 1
+        dlearn_int_inh{s}/dt = learning_w_inh{s} / ms : 1
+"""
+
+    def _brian2_stdp_parameters(self) -> str:
+        """STDP configuration, shared by every compartment of a cell."""
+        return """
+        # STDP parameters (set by enable_plasticity)
+        plasticity_on : 1
+        theta_ltp_exc : 1
+        theta_ltd_exc : 1
+        half_ltp_exc : 1
+        half_ltd_exc : 1
+        slope_exc : 1
+        A_ltp_exc : 1
+        A_ltd_exc : 1
+        learning_tau_exc : 1
+        theta_ltp_inh : 1
+        theta_ltd_inh : 1
+        half_ltp_inh : 1
+        half_ltd_inh : 1
+        slope_inh : 1
+        A_ltp_inh : 1
+        A_ltd_inh : 1
+        learning_tau_inh : 1
+"""
+
+    def _brk_equations(self, params):
         p = params
 
         # Geometry: coupling conductance
-        # In NEURON: Ra is set so that the coupling between soma and dend gives gc
-        # gc is in mS/cm2, we convert to brian2 units in the equations
-        # gc_coupling = gc / (p * (1-p)) between compartments
+        # In NEURON: Ra is set so that the coupling between soma and dend gives gc_mS_per_cm2
+        # gc_mS_per_cm2 is in mS/cm2, we convert to brian2 units in the equations
+        # gc_coupling = gc_mS_per_cm2 / (p * (1-p)) between compartments
         pp = p["pp"]
         Ltotal = p["Ltotal"]
-        gc = p["gc"]
+        gc_mS_per_cm2 = p["gc_mS_per_cm2"]
         cm = p["global_cm"]
         cm_ratio = p["cm_ratio"]
         diam = p["global_diam"]
@@ -496,14 +1253,14 @@ class ReducedCalciumSomaDendrite(Model):
 
         # Compartment areas (um^2) and lengths
         L_soma = pp * Ltotal  # um
-        # L_dend = (1 - pp) * Ltotal  # um
+        L_dend = (1 - pp) * Ltotal  # um
         area_soma = math.pi * diam * L_soma  # um^2
-        # area_dend = math.pi * diam * L_dend  # um^2
+        area_dend = math.pi * diam * L_dend  # um^2
 
         # Axial resistance: same formula as in BRK.py biophys()
-        # Ra is set so coupling effective conductance = gc (mS/cm2)
-        # The coupling current: I_coupling = gc/(p*(1-p)) * (V_other - V_self) in mS/cm2 * mV = uA/cm2
-        # Convert to nA: I_nA = I_mA_per_cm2 * area_cm2 * 1000
+        # Ra is set so coupling effective conductance = gc_mS_per_cm2 (mS/cm2)
+        # The coupling current: I_coupling = gc_mS_per_cm2/(p*(1-p)) * (V_other - V_self) in mS/cm2 * mV = uA/cm2
+        # Convert to nA: I = I_mA_per_cm2 * area_cm2 * 1000
         # But in brian2 we work with mV directly in the ODE
         # dV/dt = ... / (cm * area) where cm is uF/cm2
         # The voltage equation: C * dV/dt = -I_ionic + I_coupling + I_stim (all in mA/cm2 or equivalent)
@@ -515,26 +1272,35 @@ class ReducedCalciumSomaDendrite(Model):
         fL = ((25.0 / 293.15) * (celsius + 273.15)) / 2.0
         cao = 2.0  # mM external calcium
 
-        # gc_eff: coupling in S/cm2 = gc * 1e-3 (since gc in mS/cm2)
-        # I_coup_soma = gc_eff / (pp * (1-pp)) * (Vd - Vs)  [A/cm2]
-        # In the ODE: dVs/dt = 1/C * (...) where C in uF/cm2
-        # 1/C * I [mA/cm2] gives mV/ms since: mA/cm2 / (uF/cm2) = mA/uF = 1000 V/s = mV/ms (just right!)
-        # gc contribution: gc in mS/cm2, so gc*(Vd-Vs)/(pp*(1-pp)) in mS/cm2 * mV = uA/cm2 = 0.001 mA/cm2
-        gc_factor = gc / (pp * (1 - pp)) * 0.001  # convert to mA/cm2 per mV -> S/cm2
+        # Soma-dendrite coupling.
+        #
+        # In the ODE: 1/C * I [mA/cm2] gives mV/ms, since
+        # mA/cm2 / (uF/cm2) = mA/uF = 1000 V/s = mV/ms.
+        area_soma_cm2 = area_soma * 1e-8
+        area_dend_cm2 = area_dend * 1e-8
+        # `1/(2*ri)` is what BRK.py sets, and NEURON's `ri(0.5)` is already
+        # the section's own half-segment resistance -- so the half-section
+        # conductance is `1/ri`, twice that. Halving it here would double the
+        # separation between the compartments under load.
+        g_half_s = 2.0 * (gc_mS_per_cm2 / pp) * area_soma_cm2 * 1e3  # uS
+        g_half_d = 2.0 * (gc_mS_per_cm2 / pp) * area_dend_cm2 * 1e3  # uS
+        g_coup = 1.0 / (1.0 / g_half_s + 1.0 / g_half_d)  # uS
+        gc_soma = g_coup * 1e-6 / area_soma_cm2  # S/cm2
+        gc_dend = g_coup * 1e-6 / area_dend_cm2  # S/cm2
 
         ic_constant = p.get("ic_constant", 0.0)
         ic_constant_d = p.get("ic_constant_d", 0.0)
 
-        # Unit conversion: synaptic conductance in uS, voltage in mV
-        # g_syn * (V - e) gives nA;  convert to mA/cm2: * 1e-6 / area_cm2
-        # Sign: NEURON i = g*(v-e) is outward current; we want -i for dV/dt
-        syn_factor = 1e-6 / (area_soma * 1e-8)  # nA -> mA/cm2
+        synapse_blocks = self._brian2_synapse_block(
+            "", "Vs", area_soma_cm2
+        ) + self._brian2_synapse_block("_d", "Vd", area_dend_cm2)
+        stdp_parameters = self._brian2_stdp_parameters()
 
         return f"""
         # Soma voltage
         dVs/dt = (1000.0/{cm * cm_ratio}) * (-I_Na - I_K - I_KCa_s - I_CaN_s - I_leak_s - I_coup_s + I_noise_s + I_stim_s + I_ext + I_syn + {ic_constant}) / ms : 1
         # Dendrite voltage
-        dVd/dt = (1000.0/{cm}) * (-I_KCa_d - I_CaN_d - I_CaL_d - I_leak_d - I_coup_d + I_stim_d + {ic_constant_d}) / ms : 1
+        dVd/dt = (1000.0/{cm}) * (-I_KCa_d - I_CaN_d - I_CaL_d - I_leak_d - I_coup_d + I_noise_d + I_stim_d + I_syn_d + {ic_constant_d}) / ms : 1
 
         # --- Soma currents (mA/cm2) ---
         I_Na = {p["soma_gmax_Na"]} * m_inf_s**3 * h_s * (Vs - E_Na) : 1
@@ -550,8 +1316,8 @@ class ReducedCalciumSomaDendrite(Model):
         I_leak_d = {p["dend_g_pas"]} * (Vd - ({e_pas})) : 1
 
         # --- Coupling (mA/cm2) ---
-        I_coup_s = {gc_factor} * (Vs - Vd) : 1
-        I_coup_d = {gc_factor} * (Vd - Vs) : 1
+        I_coup_s = {gc_soma} * (Vs - Vd) : 1
+        I_coup_d = {gc_dend} * (Vd - Vs) : 1
 
         # --- GHK driving force for calcium ---
         ghk_s = -({fN}) * (1.0 - (Ca_s / {cao}) * exp(Vs / {fN})) * efun_s : 1
@@ -590,93 +1356,24 @@ class ReducedCalciumSomaDendrite(Model):
         E_Na : 1
         E_K : 1
 
+        stim_index : integer (constant)
+
         # --- Extracellular stimulus as current density (mA/cm2) ---
         # V_ext enters through passive conductance: I = g_pas * V_ext
         # (linearized approximation of NEURON extracellular mechanism)
-        V_ext = stim(t, i + {offset}) / mV : 1
-        I_stim_s = {p["soma_g_pas"]} * V_ext : 1
+        V_ext = stim_v(t, stim_index) / mV : 1
+        I_stim_s = {p["soma_g_pas"]} * V_ext + stim_i(t, stim_index)/amp * {1000.0 / area_soma_cm2} : 1
         I_stim_d = {p["dend_g_pas"]} * V_ext : 1
 
-        # --- Synaptic conductances (dual-exponential, in uS) ---
-        dA_ampa/dt = -A_ampa / (tau_rise_ampa * ms) : 1
-        dB_ampa/dt = -B_ampa / (tau_decay_ampa * ms) : 1
-        dA_nmda/dt = -A_nmda / (tau_rise_nmda * ms) : 1
-        dB_nmda/dt = -B_nmda / (tau_decay_nmda * ms) : 1
-        dA_gaba_a/dt = -A_gaba_a / (tau_rise_gaba_a * ms) : 1
-        dB_gaba_a/dt = -B_gaba_a / (tau_decay_gaba_a * ms) : 1
-        dA_gaba_b/dt = -A_gaba_b / (tau_rise_gaba_b * ms) : 1
-        dB_gaba_b/dt = -B_gaba_b / (tau_decay_gaba_b * ms) : 1
-
-        g_ampa = B_ampa - A_ampa : 1
-        g_nmda = B_nmda - A_nmda : 1
-        g_gaba_a = B_gaba_a - A_gaba_a : 1
-        g_gaba_b = B_gaba_b - A_gaba_b : 1
-
-        # NMDA Mg2+ block (Jahr & Stevens)
-        mgblock = 1.0 / (1.0 + exp(nmda_gamma * -(Vs + nmda_vshift)) * (nmda_mg / nmda_Kd)) : 1
-        nmda_mg : 1
-        nmda_Kd : 1
-        nmda_gamma : 1
-        nmda_vshift : 1
-
-        # Synaptic time constants (set per population during init)
-        tau_rise_ampa : 1
-        tau_decay_ampa : 1
-        tau_rise_nmda : 1
-        tau_decay_nmda : 1
-        tau_rise_gaba_a : 1
-        tau_decay_gaba_a : 1
-        tau_rise_gaba_b : 1
-        tau_decay_gaba_b : 1
-
-        # Synaptic reversal potentials
-        e_ampa : 1
-        e_nmda : 1
-        e_gaba_a : 1
-        e_gaba_b : 1
-
-        # Synaptic current (mA/cm2, sign: negative = inward = depolarizing for exc)
-        I_syn_ampa = g_ampa * (Vs - e_ampa) * {syn_factor} : 1
-        I_syn_nmda = g_nmda * mgblock * (Vs - e_nmda) * {syn_factor} : 1
-        I_syn_gaba_a = g_gaba_a * (Vs - e_gaba_a) * {syn_factor} : 1
-        I_syn_gaba_b = g_gaba_b * (Vs - e_gaba_b) * {syn_factor} : 1
-        I_syn = -(I_syn_ampa + I_syn_nmda + I_syn_gaba_a + I_syn_gaba_b) : 1
-
-        # --- STDP learning signal (excitatory rule, shared across connections) ---
-        exc_ltd = int(Vs > theta_ltd_exc) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltd_exc) * log(slope_exc), -500, 500)))) : 1
-        exc_ltp = int(Vs > theta_ltp_exc) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltp_exc) * log(slope_exc), -500, 500)))) : 1
-        sig_sat_exc = 2.0 / (1.0 + exp(clip(-(-A_ltd_exc * exc_ltd + A_ltp_exc * 2.0 * exc_ltp) / (learning_tau_exc + 1e-20) * log(slope_exc), -500, 500))) - 1.0 : 1
-        dlearning_w_exc/dt = -learning_w_exc / (4.0 * ms) + plasticity_on * sig_sat_exc / (125.0 * ms) : 1
-        dlearn_int_exc/dt = learning_w_exc / ms : 1
-
-        # --- STDP learning signal (inhibitory rule, shared across connections) ---
-        inh_ltd = int(Vs < theta_ltd_inh) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltd_inh) * log(slope_inh), -500, 500)))) : 1
-        inh_ltp = int(Vs < theta_ltp_inh) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltp_inh) * log(slope_inh), -500, 500)))) : 1
-        sig_sat_inh = 2.0 / (1.0 + exp(clip(-(-A_ltd_inh * inh_ltd + A_ltp_inh * 2.0 * inh_ltp) / (learning_tau_inh + 1e-20) * log(slope_inh), -500, 500))) - 1.0 : 1
-        dlearning_w_inh/dt = -learning_w_inh / ms + plasticity_on * sig_sat_inh / (125.0 * ms) : 1
-        dlearn_int_inh/dt = learning_w_inh / ms : 1
-
-        # STDP parameters (set by enable_plasticity)
-        plasticity_on : 1
-        theta_ltp_exc : 1
-        theta_ltd_exc : 1
-        half_ltp_exc : 1
-        half_ltd_exc : 1
-        slope_exc : 1
-        A_ltp_exc : 1
-        A_ltd_exc : 1
-        learning_tau_exc : 1
-        theta_ltp_inh : 1
-        theta_ltd_inh : 1
-        half_ltp_inh : 1
-        half_ltd_inh : 1
-        slope_inh : 1
-        A_ltp_inh : 1
-        A_ltd_inh : 1
-        learning_tau_inh : 1
-
+{synapse_blocks}{stdp_parameters}
         # --- Noise as current density (mA/cm2) ---
-        I_noise_s = (g_noise_e * (Vs - 0) + g_noise_i * (Vs - (-75))) * (-1e-6 / {area_soma * 1e-8}) : 1
+        # Split by compartment exactly as Gfluct3 is configured on this cell in
+        # the NEURON backend: inhibitory background on the soma, excitatory on
+        # the dendrite. Gfluct3 clips the conductance it uses at zero, so the
+        # same clip is applied here -- without it a large std_e/g_e0 ratio
+        # gives brian2 a lower effective mean conductance than NEURON.
+        I_noise_s = (clip(g_noise_i, 0, inf) * (Vs - (-75))) * (-1e-6 / {area_soma_cm2}) : 1
+        I_noise_d = (clip(g_noise_e, 0, inf) * (Vd - 0)) * (-1e-6 / {area_dend_cm2}) : 1
 
         # --- Noise conductances (updated externally via run_regularly) ---
         g_noise_e : 1
@@ -701,178 +1398,81 @@ class ReducedCalciumSomaDendrite(Model):
         v = Vs * mV : volt
         """
 
-    def _prn_equations(self, offset, params):
+    def _v1in_equations(self, params):
+        """Single-compartment V1 Renshaw cell, mirroring ``templates/V1In.py``.
+
+        Same channel set as the NEURON template -- Nas, Kdr, Ka_v1in, KCa, CaN
+        over a first-order calcium pool -- on a sphere-equivalent soma
+        (``L = diam``). There is no dendrite, so the coupling, the second
+        stimulus site and the dendritic recording slot all drop out.
+        """
         p = params
-        pp = p["pp"]
-        Ltotal = p["Ltotal"]
-        gc = p["gc"]
         cm = p["global_cm"]
-        cm_ratio = p["cm_ratio"]
         diam = p["global_diam"]
         e_pas = p["e_pas"]
 
-        L_soma = pp * Ltotal
-        # L_dend = (1 - pp) * Ltotal
-        area_soma = math.pi * diam * L_soma
-        # area_dend = math.pi * diam * L_dend
+        # V1In.geometry(): L = diam, one segment
+        area_soma = math.pi * diam * diam  # um^2
 
         celsius = 6.3
         fN = ((36.0 / 293.15) * (celsius + 273.15)) / 2.0
-        cao = 2.0
-
-        gc_factor = gc / (pp * (1 - pp)) * 0.001  # S/cm2
-
-        # Temperature correction for Q10=3
-        Q10 = 3.0
-        tcorr = Q10 ** ((celsius - 36.0) / 10.0)
+        cao = 2.0  # mM external calcium
 
         ic_constant = p.get("ic_constant", 0.0)
-        ic_constant_d = p.get("ic_constant_d", 0.0)
 
-        # Unit conversion: synaptic conductance in uS, voltage in mV
-        syn_factor = 1e-6 / (area_soma * 1e-8)
+        synapse_blocks = self._brian2_synapse_block("", "Vs", area_soma * 1e-8)
+        stdp_parameters = self._brian2_stdp_parameters()
 
         return f"""
-        # Soma voltage
-        dVs/dt = (1000.0/{cm * cm_ratio}) * (-I_Na - I_K - I_leak_s - I_coup_s + I_noise_s + I_stim_s + I_ext + I_syn + {ic_constant}) / ms : 1
-        # Dendrite voltage
-        dVd/dt = (1000.0/{cm}) * (-I_Ca - I_KCa - I_leak_d - I_coup_d + I_stim_d + {ic_constant_d}) / ms : 1
+        # Soma voltage (the only compartment)
+        dVs/dt = (1000.0/{cm}) * (-I_Na - I_K - I_Ka - I_KCa_s - I_CaN_s - I_leak_s + I_noise_s + I_stim_s + I_ext + I_syn + {ic_constant}) / ms : 1
 
         # --- Soma currents (mA/cm2) ---
-        I_Na = {p["soma_gmax_Na"]} * m_inf_pr**2 * h_pr * (Vs - E_Na) : 1
-        I_K = {p["soma_gmax_K"]} * n_pr * (Vs - E_K) : 1
+        I_Na = {p["soma_gmax_Na"]} * m_inf_s**3 * h_s * (Vs - E_Na) : 1
+        I_K = {p["soma_gmax_K"]} * n_s**4 * (Vs - E_K) : 1
+        I_Ka = {p["soma_gmax_Ka"]} * a_k * b_k * (Vs - E_K) : 1
+        I_KCa_s = {p["soma_gmax_KCa"]} * (Ca_s / (Ca_s + 0.0005)) * (Vs - E_K) : 1
+        I_CaN_s = {p["soma_gmax_CaN"]} * mnS**2 * hnS * ghk_s : 1
         I_leak_s = {p["soma_g_pas"]} * (Vs - ({e_pas})) : 1
 
-        # --- Dendrite currents (mA/cm2) ---
-        I_Ca = {p["dend_gmax_Ca"]} * s_pr**2 * r_pr * ghk_d : 1
-        I_KCa = {p["dend_gmax_KCa"]} * c_pr * chi_d * (Vd - E_K) : 1
-        I_leak_d = {p["dend_g_pas"]} * (Vd - ({e_pas})) : 1
+        # --- GHK driving force for calcium ---
+        ghk_s = -({fN}) * (1.0 - (Ca_s / {cao}) * exp(Vs / {fN})) * efun_s : 1
+        efun_s = int(abs(Vs / {fN}) < 1e-4) * (1.0 - Vs / {fN} / 2.0) + int(abs(Vs / {fN}) >= 1e-4) * ((Vs / {fN}) / (exp(Vs / {fN}) - 1.0 + 1e-20)) : 1
 
-        # --- Coupling (mA/cm2) ---
-        I_coup_s = {gc_factor} * (Vs - Vd) : 1
-        I_coup_d = {gc_factor} * (Vd - Vs) : 1
+        # --- Gating variables (Nas, Kdr; identical kinetics to the motoneuron) ---
+        m_inf_s = 1.0 / (1.0 + exp(-(Vs + 35.0) / 7.8)) : 1
+        dh_s/dt = (1.0 / (1.0 + exp((Vs + 55.0) / 7.0)) - h_s) / (30.0 / (exp((Vs + 50.0) / 15.0) + exp(-(Vs + 50.0) / 16.0))) / ms : 1
+        dn_s/dt = (1.0 / (1.0 + exp(-(Vs + 28.0) / 15.0)) - n_s) / (7.0 / (exp((Vs + 40.0) / 40.0) + exp(-(Vs + 40.0) / 50.0))) / ms : 1
 
-        # --- GHK for Ca ---
-        ghk_d = -({fN}) * (1.0 - (Ca_d / {cao}) * exp(Vd / {fN})) * efun_d : 1
-        efun_d = int(abs(Vd / {fN}) < 1e-4) * (1.0 - Vd / {fN} / 2.0) + int(abs(Vd / {fN}) >= 1e-4) * ((Vd / {fN}) / (exp(Vd / {fN}) - 1.0 + 1e-20)) : 1
+        # --- A-type potassium (Ka_v1in): fast activation, slow inactivation ---
+        da_k/dt = (1.0 / (1.0 + exp(-(Vs + 36.0) / 8.0)) - a_k) / (1.0 * ms) : 1
+        db_k/dt = (1.0 / (1.0 + exp((Vs + 66.0) / 8.0)) - b_k) / (15.0 * ms) : 1
 
-        # --- Na gating (HH alpha/beta with Q10) ---
-        m_inf_pr = am_pr / (am_pr + bm_pr) : 1
-        am_pr = {tcorr} * 0.32 * linoid_am : 1
-        bm_pr = {tcorr} * 0.28 * linoid_bm : 1
-        linoid_am = int(abs((-46.9 - Vs) / 4.0) < 1e-6) * 4.0 * (1.0 - (-46.9 - Vs) / 4.0 / 2.0) + int(abs((-46.9 - Vs) / 4.0) >= 1e-6) * ((-46.9 - Vs) / (exp((-46.9 - Vs) / 4.0) - 1.0 + 1e-20)) : 1
-        linoid_bm = int(abs((Vs + 19.9) / 5.0) < 1e-6) * 5.0 * (1.0 - (Vs + 19.9) / 5.0 / 2.0) + int(abs((Vs + 19.9) / 5.0) >= 1e-6) * ((Vs + 19.9) / (exp((Vs + 19.9) / 5.0) - 1.0 + 1e-20)) : 1
+        # CaN gating
+        dmnS/dt = (1.0 / (1.0 + exp((Vs + 30.0) / (-5.0))) - mnS) / (4.0 * ms) : 1
+        dhnS/dt = (1.0 / (1.0 + exp((Vs + 45.0) / 5.0)) - hnS) / (40.0 * ms) : 1
 
-        dh_pr/dt = ({tcorr} * 0.128 * exp((-43.0 - Vs) / 18.0) - h_pr * ({tcorr} * 0.128 * exp((-43.0 - Vs) / 18.0) + {tcorr} * 4.0 / (1.0 + exp((-20.0 - Vs) / 5.0)))) / ms : 1
+        # --- Calcium dynamics ---
+        dCa_s/dt = {p["soma_f_Caconc"]} * (clip(-{p["soma_alpha_Caconc"]} * (I_CaN_s - I_CaN_s_rest), 0, inf) - {p["soma_kCa_Caconc"]} * (Ca_s - 1e-5)) / ms : 1
 
-        # --- K gating ---
-        dn_pr/dt = (n_inf_pr - n_pr) / tau_n_pr / ms : 1
-        an_pr = {tcorr} * 0.016 * linoid_an : 1
-        bn_pr = {tcorr} * 0.25 * exp(-1.0 - 0.025 * Vs) : 1
-        linoid_an = int(abs((-24.9 - Vs) / 5.0) < 1e-6) * 5.0 * (1.0 - (-24.9 - Vs) / 5.0 / 2.0) + int(abs((-24.9 - Vs) / 5.0) >= 1e-6) * ((-24.9 - Vs) / (exp((-24.9 - Vs) / 5.0) - 1.0 + 1e-20)) : 1
-        n_inf_pr = an_pr / (an_pr + bn_pr + 1e-20) : 1
-        tau_n_pr = 1.0 / (an_pr + bn_pr + 1e-20) : 1
-
-        # --- Ca channel gating (s^2 * r) ---
-        ds_pr/dt = ({tcorr} * 5.0 / (1.0 + exp(0.1 * (5.0 - Vd))) - s_pr * ({tcorr} * 5.0 / (1.0 + exp(0.1 * (5.0 - Vd))) + {tcorr} * 0.2 * xs_pr / (1.0 - exp(-xs_pr) + 1e-20))) / ms : 1
-        xs_pr = -0.2 * (Vd + 8.9) + 1e-10 : 1
-        dr_pr/dt = ({tcorr} * 0.1673 * exp(-0.03035 * (Vd + 38.5)) - r_pr * ({tcorr} * 0.1673 * exp(-0.03035 * (Vd + 38.5)) + {tcorr} * 0.5 / (1.0 + exp(0.3 * (8.9 - Vd))))) / ms : 1
-
-        # --- KCa gating (c * chi_d) ---
-        dc_pr/dt = (c_inf_pr - c_pr) / tau_c_pr / ms : 1
-        c_inf_pr = clip(1.0 / (1.0 + exp(-(10.1 + Vd) / 0.1016)), 1e-20, 1.0)**0.00925 : 1
-        tau_c_pr = 3.627 * exp(0.03704 * Vd) / {tcorr} : 1
-        chi_d = clip(1.073 * sin(0.003453 * Ca_d + 0.08095) + 0.08408 * sin(0.01634 * Ca_d - 2.34) + 0.01811 * sin(0.0348 * Ca_d - 0.9918), 0, inf) : 1
-
-        # --- Ca dynamics ---
-        dCa_d/dt = (clip(-{p["dend_d_Caconc"]} * 10.0 * (I_Ca - I_Ca_d_rest), 0, inf) - {p["dend_beta_Caconc"]} * (Ca_d - 1e-5)) / ms : 1
-        I_Ca_d_rest : 1
+        I_CaN_s_rest : 1
 
         # --- Reversal potentials ---
         E_Na : 1
         E_K : 1
 
+        stim_index : integer (constant)
+
         # --- Extracellular stimulus as current density (mA/cm2) ---
-        V_ext = stim(t, i + {offset}) / mV : 1
-        I_stim_s = {p["soma_g_pas"]} * V_ext : 1
-        I_stim_d = {p["dend_g_pas"]} * V_ext : 1
+        V_ext = stim_v(t, stim_index) / mV : 1
+        I_stim_s = {p["soma_g_pas"]} * V_ext + stim_i(t, stim_index)/amp * {1000.0 / (area_soma * 1e-8)} : 1
 
-        # --- Synaptic conductances (dual-exponential, in uS) ---
-        dA_ampa/dt = -A_ampa / (tau_rise_ampa * ms) : 1
-        dB_ampa/dt = -B_ampa / (tau_decay_ampa * ms) : 1
-        dA_nmda/dt = -A_nmda / (tau_rise_nmda * ms) : 1
-        dB_nmda/dt = -B_nmda / (tau_decay_nmda * ms) : 1
-        dA_gaba_a/dt = -A_gaba_a / (tau_rise_gaba_a * ms) : 1
-        dB_gaba_a/dt = -B_gaba_a / (tau_decay_gaba_a * ms) : 1
-        dA_gaba_b/dt = -A_gaba_b / (tau_rise_gaba_b * ms) : 1
-        dB_gaba_b/dt = -B_gaba_b / (tau_decay_gaba_b * ms) : 1
-
-        g_ampa = B_ampa - A_ampa : 1
-        g_nmda = B_nmda - A_nmda : 1
-        g_gaba_a = B_gaba_a - A_gaba_a : 1
-        g_gaba_b = B_gaba_b - A_gaba_b : 1
-
-        # NMDA Mg2+ block
-        mgblock = 1.0 / (1.0 + exp(nmda_gamma * -(Vs + nmda_vshift)) * (nmda_mg / nmda_Kd)) : 1
-        nmda_mg : 1
-        nmda_Kd : 1
-        nmda_gamma : 1
-        nmda_vshift : 1
-
-        tau_rise_ampa : 1
-        tau_decay_ampa : 1
-        tau_rise_nmda : 1
-        tau_decay_nmda : 1
-        tau_rise_gaba_a : 1
-        tau_decay_gaba_a : 1
-        tau_rise_gaba_b : 1
-        tau_decay_gaba_b : 1
-
-        e_ampa : 1
-        e_nmda : 1
-        e_gaba_a : 1
-        e_gaba_b : 1
-
-        I_syn_ampa = g_ampa * (Vs - e_ampa) * {syn_factor} : 1
-        I_syn_nmda = g_nmda * mgblock * (Vs - e_nmda) * {syn_factor} : 1
-        I_syn_gaba_a = g_gaba_a * (Vs - e_gaba_a) * {syn_factor} : 1
-        I_syn_gaba_b = g_gaba_b * (Vs - e_gaba_b) * {syn_factor} : 1
-        I_syn = -(I_syn_ampa + I_syn_nmda + I_syn_gaba_a + I_syn_gaba_b) : 1
-
-        # --- STDP learning signal (excitatory rule) ---
-        exc_ltd = int(Vs > theta_ltd_exc) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltd_exc) * log(slope_exc), -500, 500)))) : 1
-        exc_ltp = int(Vs > theta_ltp_exc) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltp_exc) * log(slope_exc), -500, 500)))) : 1
-        sig_sat_exc = 2.0 / (1.0 + exp(clip(-(-A_ltd_exc * exc_ltd + A_ltp_exc * 2.0 * exc_ltp) / (learning_tau_exc + 1e-20) * log(slope_exc), -500, 500))) - 1.0 : 1
-        dlearning_w_exc/dt = -learning_w_exc / (4.0 * ms) + plasticity_on * sig_sat_exc / (125.0 * ms) : 1
-        dlearn_int_exc/dt = learning_w_exc / ms : 1
-
-        # --- STDP learning signal (inhibitory rule) ---
-        inh_ltd = int(Vs < theta_ltd_inh) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltd_inh) * log(slope_inh), -500, 500)))) : 1
-        inh_ltp = int(Vs < theta_ltp_inh) * (1.0 / (1.0 + exp(clip(-(Vs - half_ltp_inh) * log(slope_inh), -500, 500)))) : 1
-        sig_sat_inh = 2.0 / (1.0 + exp(clip(-(-A_ltd_inh * inh_ltd + A_ltp_inh * 2.0 * inh_ltp) / (learning_tau_inh + 1e-20) * log(slope_inh), -500, 500))) - 1.0 : 1
-        dlearning_w_inh/dt = -learning_w_inh / ms + plasticity_on * sig_sat_inh / (125.0 * ms) : 1
-        dlearn_int_inh/dt = learning_w_inh / ms : 1
-
-        plasticity_on : 1
-        theta_ltp_exc : 1
-        theta_ltd_exc : 1
-        half_ltp_exc : 1
-        half_ltd_exc : 1
-        slope_exc : 1
-        A_ltp_exc : 1
-        A_ltd_exc : 1
-        learning_tau_exc : 1
-        theta_ltp_inh : 1
-        theta_ltd_inh : 1
-        half_ltp_inh : 1
-        half_ltd_inh : 1
-        slope_inh : 1
-        A_ltp_inh : 1
-        A_ltd_inh : 1
-        learning_tau_inh : 1
-
+{synapse_blocks}{stdp_parameters}
         # --- Noise as current density (mA/cm2) ---
-        I_noise_s = (g_noise_e * (Vs - 0) + g_noise_i * (Vs - (-75))) * (-1e-6 / {area_soma * 1e-8}) : 1
+        # The soma is the only site, so unlike the motoneuron it carries both
+        # the excitatory and the inhibitory background -- as Gfluct3 does on
+        # this cell in the NEURON backend, clip at zero included
+        I_noise_s = (clip(g_noise_e, 0, inf) * (Vs - 0) + clip(g_noise_i, 0, inf) * (Vs - (-75))) * (-1e-6 / {area_soma * 1e-8}) : 1
 
         # --- Noise conductances (updated externally via run_regularly) ---
         g_noise_e : 1
@@ -884,27 +1484,39 @@ class ReducedCalciumSomaDendrite(Model):
         amp_e : 1
         amp_i : 1
 
+        # --- External current for optogenetic injection ---
         I : amp
         I_ext = I/amp * {1000.0 / (area_soma * 1e-8)} : 1
         noise_amplitude : 1
 
-        # --- Total membrane current per compartment (mA/cm2, positive outward) ---
-        I_memb_s = I_Na + I_K + I_leak_s + I_coup_s : 1
-        I_memb_d = I_Ca + I_KCa + I_leak_d + I_coup_d : 1
+        # --- Total membrane current (mA/cm2, positive outward) ---
+        I_memb_s = I_Na + I_K + I_Ka + I_KCa_s + I_CaN_s + I_leak_s : 1
+        # No dendrite. The slot is kept so the per-cell recording layout stays
+        # (soma, dend) as it is for the motoneuron and in the NEURON backend,
+        # where the compartment this cell does not have reads back as zeros.
+        I_memb_d = 0.0 * I_memb_s : 1
 
         # v alias for voltage monitoring (Vs is dimensionless in mV, convert to volt)
         v = Vs * mV : volt
         """
 
-    def brian2_population_group(self, population_name, n, offset, coordinates, prng):
-        import brian2 as b2
+    def _brian2_refractory(self, v_threshold: float) -> str:
+        return (
+            f"(Vs > {v_threshold}) or (t - lastspike < {self.refractory_period} * ms)"
+        )
+
+    def brian2_population_group(
+        self, population_name, n, offset, coordinates, prng, rows=None
+    ):
         import math as _m
 
+        import brian2 as b2
+
         if population_name == "EXC":
-            p = self.params("BoothRinzelKiehn-MN")
+            p = self.params(self._exc_params_name())
 
             # Compute ic_constant dynamically from equilibrium condition
-            v_rest = p["V_rest"]
+            v_rest = hold_potential(p)
             e_pas = p["e_pas"]
             celsius = 6.3
             fN = ((36.0 / 293.15) * (celsius + 273.15)) / 2.0
@@ -914,10 +1526,7 @@ class ReducedCalciumSomaDendrite(Model):
 
             def _ghk(v, ci, co, f):
                 nu = v / f
-                if abs(nu) < 1e-4:
-                    ef = 1.0 - nu / 2.0
-                else:
-                    ef = nu / (_m.exp(nu) - 1.0)
+                ef = 1.0 - nu / 2.0 if abs(nu) < 0.0001 else nu / (_m.exp(nu) - 1.0)
                 return -f * (1.0 - (ci / co) * _m.exp(nu)) * ef
 
             # Gating at rest
@@ -951,7 +1560,7 @@ class ReducedCalciumSomaDendrite(Model):
             I_leak_d = p["dend_g_pas"] * (v_rest - e_pas)
             p["ic_constant_d"] = I_KCa_d + I_CaN_d + I_CaL_d + I_leak_d
 
-            equations = self._brk_equations(offset, p)
+            equations = self._brk_equations(p)
 
             _use_gsl = os.environ.get("LIVN_USE_LIBGSL", "0") == "1"
             _method = "gsl_rkf45" if _use_gsl else "euler"
@@ -960,16 +1569,16 @@ class ReducedCalciumSomaDendrite(Model):
             population = b2.NeuronGroup(
                 n,
                 equations,
-                threshold="Vs > %f" % p["V_threshold"],
+                threshold="Vs > {:f}".format(p["V_threshold"]),
                 reset="",  # no artificial reset for biophysical model
-                refractory=2 * b2.ms,
+                refractory=self._brian2_refractory(p["V_threshold"]),
                 method=_method,
                 name=population_name,
                 dt=_dt * b2.ms,
             )
 
             # Initial conditions
-            v_rest = p["V_rest"]
+            v_rest = hold_potential(p)
             population.Vs = v_rest
             population.Vd = v_rest
 
@@ -992,10 +1601,7 @@ class ReducedCalciumSomaDendrite(Model):
 
             def _ghk(v, ci, co, f):
                 nu = v / f
-                if abs(nu) < 1e-4:
-                    ef = 1.0 - nu / 2.0
-                else:
-                    ef = nu / (_m.exp(nu) - 1.0)
+                ef = 1.0 - nu / 2.0 if abs(nu) < 0.0001 else nu / (_m.exp(nu) - 1.0)
                 return -f * (1.0 - (ci / co) * _m.exp(nu)) * ef
 
             ghk_s = _ghk(v_rest, cai0, cao, fN)
@@ -1029,78 +1635,43 @@ class ReducedCalciumSomaDendrite(Model):
             population.area_dend_cm2 = _m.pi * _diam * ((1 - _pp) * _Ltot) * 1e-8
 
         else:
-            # INH = Pinsky-Rinzel
-            p = self.params("PinskyRinzel-PVBC")
+            p = self.params(self._inh_params_name())
 
-            # Compute ic_constant from equilibrium condition
-            v_rest = p["V_rest"]
+            v_rest = hold_potential(p)
             e_pas = p["e_pas"]
             celsius = 6.3
-            tcorr = 3.0 ** ((celsius - 36.0) / 10.0)
-
-            # Na gating at rest
-            am = tcorr * 0.32 * _linoid(-46.9 - v_rest, 4.0)
-            bm = tcorr * 0.28 * _linoid(v_rest + 19.9, 5.0)
-            m_inf_pr = am / (am + bm)
-            ah = tcorr * 0.128 * _m.exp((-43.0 - v_rest) / 18.0)
-            bh = tcorr * 4.0 / (1.0 + _m.exp((-20.0 - v_rest) / 5.0))
-            h_rest = ah / (ah + bh)
-
-            # K gating at rest
-            an = tcorr * 0.016 * _linoid(-24.9 - v_rest, 5.0)
-            bn = tcorr * 0.25 * _m.exp(-1.0 - 0.025 * v_rest)
-            n_rest = an / (an + bn)
-
-            I_Na = p["soma_gmax_Na"] * m_inf_pr**2 * h_rest * (v_rest - 50.0)
-            I_K = p["soma_gmax_K"] * n_rest * (v_rest - (-77.0))
-            I_leak = p["soma_g_pas"] * (v_rest - e_pas)
-            p = dict(p)
-            p["ic_constant"] = I_Na + I_K + I_leak
-
-            # Dendrite currents at rest
             fN = ((36.0 / 293.15) * (celsius + 273.15)) / 2.0
             cao = 2.0
             cai0 = 1e-5
 
-            def _ghk_pr(v, ci, co, f):
+            def _ghk(v, ci, co, f):
                 nu = v / f
-                if abs(nu) < 1e-4:
-                    ef = 1.0 - nu / 2.0
-                else:
-                    ef = nu / (_m.exp(nu) - 1.0)
+                ef = 1.0 - nu / 2.0 if abs(nu) < 0.0001 else nu / (_m.exp(nu) - 1.0)
                 return -f * (1.0 - (ci / co) * _m.exp(nu)) * ef
 
-            a_s = tcorr * 5.0 / (1.0 + _m.exp(0.1 * (5.0 - v_rest)))
-            xs = -0.2 * (v_rest + 8.9)
-            if abs(xs) < 1e-10:
-                xs = 1e-10
-            b_s = tcorr * 0.2 * xs / (1.0 - _m.exp(-xs))
-            s_rest = a_s / (a_s + b_s)
+            # Gating at rest
+            m_inf = 1.0 / (1.0 + _m.exp(-(v_rest + 35.0) / 7.8))
+            h_rest = 1.0 / (1.0 + _m.exp((v_rest + 55.0) / 7.0))
+            n_rest = 1.0 / (1.0 + _m.exp(-(v_rest + 28.0) / 15.0))
+            a_rest = 1.0 / (1.0 + _m.exp(-(v_rest + 36.0) / 8.0))
+            b_rest = 1.0 / (1.0 + _m.exp((v_rest + 66.0) / 8.0))
+            mn_rest = 1.0 / (1.0 + _m.exp((v_rest + 30.0) / (-5.0)))
+            hn_rest = 1.0 / (1.0 + _m.exp((v_rest + 45.0) / 5.0))
 
-            ar = tcorr * 0.1673 * _m.exp(-0.03035 * (v_rest + 38.5))
-            br = tcorr * 0.5 / (1.0 + _m.exp(0.3 * (8.9 - v_rest)))
-            r_rest = ar / (ar + br)
+            ghk_rest = _ghk(v_rest, cai0, cao, fN)
 
-            x_expit = (10.1 + v_rest) / 0.1016
-            if x_expit < 0:
-                expit_val = _m.exp(x_expit) / (1.0 + _m.exp(x_expit))
-            else:
-                expit_val = 1.0 / (1.0 + _m.exp(-x_expit))
-            c_rest = max(expit_val, 1e-20) ** 0.00925
+            # Soma currents at rest
+            I_Na = p["soma_gmax_Na"] * m_inf**3 * h_rest * (v_rest - 50.0)
+            I_K = p["soma_gmax_K"] * n_rest**4 * (v_rest - (-77.0))
+            I_Ka = p["soma_gmax_Ka"] * a_rest * b_rest * (v_rest - (-77.0))
+            I_KCa = p["soma_gmax_KCa"] * (cai0 / (cai0 + 0.0005)) * (v_rest - (-77.0))
+            I_CaN = p["soma_gmax_CaN"] * mn_rest**2 * hn_rest * ghk_rest
+            I_leak = p["soma_g_pas"] * (v_rest - e_pas)
+            # what V1In.init_ic pins into `constant.mod` in NEURON
+            p = dict(p)  # copy so we can override
+            p["ic_constant"] = I_Na + I_K + I_Ka + I_KCa + I_CaN + I_leak
 
-            ghk_rest = _ghk_pr(v_rest, cai0, cao, fN)
-            chi_rest = (
-                1.073 * _m.sin(0.003453 * cai0 + 0.08095)
-                + 0.08408 * _m.sin(0.01634 * cai0 - 2.34)
-                + 0.01811 * _m.sin(0.0348 * cai0 - 0.9918)
-            )
-
-            I_Ca_d = p["dend_gmax_Ca"] * s_rest**2 * r_rest * ghk_rest
-            I_KCa_d = p["dend_gmax_KCa"] * c_rest * chi_rest * (v_rest - (-77.0))
-            I_leak_d = p["dend_g_pas"] * (v_rest - e_pas)
-            p["ic_constant_d"] = I_Ca_d + I_KCa_d + I_leak_d
-
-            equations = self._prn_equations(offset, p)
+            equations = self._v1in_equations(p)
 
             _use_gsl = os.environ.get("LIVN_USE_LIBGSL", "0") == "1"
             _method = "gsl_rkf45" if _use_gsl else "euler"
@@ -1109,97 +1680,37 @@ class ReducedCalciumSomaDendrite(Model):
             population = b2.NeuronGroup(
                 n,
                 equations,
-                threshold="Vs > %f" % p["V_threshold"],
-                reset="",
-                refractory=2 * b2.ms,
+                threshold="Vs > {:f}".format(p["V_threshold"]),
+                reset="",  # no artificial reset for biophysical model
+                refractory=self._brian2_refractory(p["V_threshold"]),
                 method=_method,
                 name=population_name,
                 dt=_dt * b2.ms,
             )
 
-            v_rest = p["V_rest"]
+            # Initial conditions
             population.Vs = v_rest
-            population.Vd = v_rest
-
-            # PR gating initial conditions
-            celsius = 6.3
-            tcorr = 3.0 ** ((celsius - 36.0) / 10.0)
-
-            # Na: m_inf, h
-            am = tcorr * 0.32 * _linoid(-46.9 - v_rest, 4.0)
-            bm = tcorr * 0.28 * _linoid(v_rest + 19.9, 5.0)
-            population.h_pr = (tcorr * 0.128 * _m.exp((-43.0 - v_rest) / 18.0)) / (
-                tcorr * 0.128 * _m.exp((-43.0 - v_rest) / 18.0)
-                + tcorr * 4.0 / (1.0 + _m.exp((-20.0 - v_rest) / 5.0))
-            )
-
-            # K: n
-            an = tcorr * 0.016 * _linoid(-24.9 - v_rest, 5.0)
-            bn = tcorr * 0.25 * _m.exp(-1.0 - 0.025 * v_rest)
-            population.n_pr = an / (an + bn)
-
-            # Ca: s, r
-            a_s = tcorr * 5.0 / (1.0 + _m.exp(0.1 * (5.0 - v_rest)))
-            xs = -0.2 * (v_rest + 8.9)
-            if abs(xs) < 1e-10:
-                xs = 1e-10
-            b_s = tcorr * 0.2 * xs / (1.0 - _m.exp(-xs))
-            population.s_pr = a_s / (a_s + b_s)
-
-            ar = tcorr * 0.1673 * _m.exp(-0.03035 * (v_rest + 38.5))
-            br = tcorr * 0.5 / (1.0 + _m.exp(0.3 * (8.9 - v_rest)))
-            population.r_pr = ar / (ar + br)
-
-            # KCa: c
-            x_expit = (10.1 + v_rest) / 0.1016
-            if x_expit < 0:
-                expit_val = _m.exp(x_expit) / (1.0 + _m.exp(x_expit))
-            else:
-                expit_val = 1.0 / (1.0 + _m.exp(-x_expit))
-            population.c_pr = max(expit_val, 1e-20) ** 0.00925
-
-            population.Ca_d = 1e-5
-
-            # Resting Ca current
-            fN = ((36.0 / 293.15) * (celsius + 273.15)) / 2.0
-            cao = 2.0
-            cai0 = 1e-5
-
-            def _ghk(v, ci, co, f):
-                nu = v / f
-                if abs(nu) < 1e-4:
-                    ef = 1.0 - nu / 2.0
-                else:
-                    ef = nu / (_m.exp(nu) - 1.0)
-                return -f * (1.0 - (ci / co) * _m.exp(nu)) * ef
-
-            s_rest = (
-                float(population.s_pr[0])
-                if hasattr(population.s_pr, "__getitem__")
-                else population.s_pr
-            )
-            r_rest = (
-                float(population.r_pr[0])
-                if hasattr(population.r_pr, "__getitem__")
-                else population.r_pr
-            )
-            if not isinstance(s_rest, (int, float)):
-                s_rest = a_s / (a_s + b_s)
-                r_rest = ar / (ar + br)
-            population.I_Ca_d_rest = (
-                p["dend_gmax_Ca"] * s_rest**2 * r_rest * _ghk(v_rest, cai0, cao, fN)
-            )
+            population.h_s = h_rest
+            population.n_s = n_rest
+            population.a_k = a_rest
+            population.b_k = b_rest
+            population.mnS = mn_rest
+            population.hnS = hn_rest
+            population.Ca_s = cai0
+            population.I_CaN_s_rest = I_CaN
 
             population.E_Na = 50.0
             population.E_K = -77.0
 
             _diam = p["global_diam"]
-            _Ltot = p["Ltotal"]
-            _pp = p["pp"]
             population.add_attribute("area_soma_cm2")
             population.add_attribute("area_dend_cm2")
-            population.area_soma_cm2 = _m.pi * _diam * (_pp * _Ltot) * 1e-8
-            population.area_dend_cm2 = _m.pi * _diam * ((1 - _pp) * _Ltot) * 1e-8
+            # sphere-equivalent soma, L = diam (V1In.geometry)
+            population.area_soma_cm2 = _m.pi * _diam * _diam * 1e-8
+            # No dendrite: the slot only keeps the recording layout uniform,
+            # and I_memb_d is identically zero, so the area is never load
+            # bearing -- it is non-zero because the backend requires it.
+            population.area_dend_cm2 = population.area_soma_cm2
 
         # Common: noise init
         population.g_noise_e = 0.0
@@ -1213,44 +1724,44 @@ class ReducedCalciumSomaDendrite(Model):
         population.I = 0 * b2.amp
         population.noise_amplitude = 0.0
 
-        # Synaptic conductance init
-        population.A_ampa = 0.0
-        population.B_ampa = 0.0
-        population.A_nmda = 0.0
-        population.B_nmda = 0.0
-        population.A_gaba_a = 0.0
-        population.B_gaba_a = 0.0
-        population.A_gaba_b = 0.0
-        population.B_gaba_b = 0.0
+        # Synaptic and STDP state, per compartment the cell actually has
+        for suffix in ("", "_d"):
+            if f"A_ampa{suffix}" not in population.variables:
+                continue
 
-        # Default synaptic time constants (overridden per connection)
-        population.tau_rise_ampa = 0.5
-        population.tau_decay_ampa = 3.0
-        population.tau_rise_nmda = 10.0
-        population.tau_decay_nmda = 35.0
-        population.tau_rise_gaba_a = 0.3
-        population.tau_decay_gaba_a = 6.0
-        population.tau_rise_gaba_b = 1.0
-        population.tau_decay_gaba_b = 5.0
+            # Conductances
+            for mech in ("ampa", "nmda", "gaba_a", "gaba_b"):
+                setattr(population, f"A_{mech}{suffix}", 0.0)
+                setattr(population, f"B_{mech}{suffix}", 0.0)
 
-        # Default reversal potentials
-        population.e_ampa = 0.0
-        population.e_nmda = 0.0
-        population.e_gaba_a = -60.0
-        population.e_gaba_b = -90.0
+            # Default time constants and reversal potentials, overridden per
+            # projection by the backend out of the graph config
+            setattr(population, f"tau_rise_ampa{suffix}", 0.5)
+            setattr(population, f"tau_decay_ampa{suffix}", 3.0)
+            setattr(population, f"tau_rise_nmda{suffix}", 10.0)
+            setattr(population, f"tau_decay_nmda{suffix}", 35.0)
+            setattr(population, f"tau_rise_gaba_a{suffix}", 0.3)
+            setattr(population, f"tau_decay_gaba_a{suffix}", 6.0)
+            setattr(population, f"tau_rise_gaba_b{suffix}", 1.0)
+            setattr(population, f"tau_decay_gaba_b{suffix}", 5.0)
+            setattr(population, f"e_ampa{suffix}", 0.0)
+            setattr(population, f"e_nmda{suffix}", 0.0)
+            setattr(population, f"e_gaba_a{suffix}", -60.0)
+            setattr(population, f"e_gaba_b{suffix}", -90.0)
 
-        # NMDA Mg block defaults
-        population.nmda_mg = 1.0
-        population.nmda_Kd = 3.57
-        population.nmda_gamma = 0.062
-        population.nmda_vshift = 0.0
+            # NMDA Mg block defaults
+            setattr(population, f"nmda_mg{suffix}", 1.0)
+            setattr(population, f"nmda_Kd{suffix}", 3.57)
+            setattr(population, f"nmda_gamma{suffix}", 0.062)
+            setattr(population, f"nmda_vshift{suffix}", 0.0)
 
-        # STDP init
+            # STDP signal state
+            setattr(population, f"learning_w_exc{suffix}", 0.0)
+            setattr(population, f"learn_int_exc{suffix}", 0.0)
+            setattr(population, f"learning_w_inh{suffix}", 0.0)
+            setattr(population, f"learn_int_inh{suffix}", 0.0)
+
         population.plasticity_on = 0.0
-        population.learning_w_exc = 0.0
-        population.learn_int_exc = 0.0
-        population.learning_w_inh = 0.0
-        population.learn_int_inh = 0.0
 
         # STDP parameters (defaults, overridden by enable_plasticity)
         population.theta_ltp_exc = -45.0
@@ -1276,7 +1787,7 @@ class ReducedCalciumSomaDendrite(Model):
         """Legacy single-synapse constructor (unused with conductance-based model)."""
         import brian2 as b2
 
-        synapse = b2.Synapses(
+        return b2.Synapses(
             pre_group,
             post_group,
             """
@@ -1289,10 +1800,14 @@ class ReducedCalciumSomaDendrite(Model):
             dt=0.025 * b2.ms,
         )
 
-        return synapse
-
     def brian2_mechanism_synapse(
-        self, pre_group, post_group, mechanism_name, mechanism_params, synapse_type
+        self,
+        pre_group,
+        post_group,
+        mechanism_name,
+        mechanism_params,
+        synapse_type,
+        compartment="soma",
     ):
         """Create a conductance-based synapse for a specific mechanism
 
@@ -1306,10 +1821,18 @@ class ReducedCalciumSomaDendrite(Model):
             Must contain: e, g_unit, tau_rise, tau_decay, weight
         synapse_type : str
             "excitatory" or "inhibitory"
+        compartment : str
+            ``"soma"`` or ``"dend"``; where the conductance is delivered and
+            which voltage the synapse (and its STDP signal) sees. A cell with
+            no dendrite takes everything on its soma.
         """
         import math
 
         import brian2 as b2
+
+        suffix = "_d" if compartment == "dend" else ""
+        if suffix and f"A_ampa{suffix}" not in post_group.variables:
+            suffix = ""  # single-compartment postsynaptic cell
 
         tau_rise = mechanism_params["tau_rise"]
         tau_decay = mechanism_params["tau_decay"]
@@ -1333,9 +1856,9 @@ class ReducedCalciumSomaDendrite(Model):
 
         # Choose the learning integral variable based on synapse type
         if synapse_type == "excitatory":
-            learn_int_var = "learn_int_exc"
+            learn_int_var = f"learn_int_exc{suffix}"
         else:
-            learn_int_var = "learn_int_inh"
+            learn_int_var = f"learn_int_inh{suffix}"
 
         model_eqs = """
             w : 1
@@ -1357,13 +1880,13 @@ class ReducedCalciumSomaDendrite(Model):
             delta = {learn_int_var}_post - last_int
             last_int = {learn_int_var}_post
             w_plastic = clip(w_plastic + plasticity_on_post * delta * w_plastic, w_min, w_max)
-            A_{mech_lower}_post += w * w_plastic * multiplier * {g_unit} * {factor}
-            B_{mech_lower}_post += w * w_plastic * multiplier * {g_unit} * {factor}
+            A_{mech_lower}{suffix}_post += w * w_plastic * multiplier * {g_unit} * {factor}
+            B_{mech_lower}{suffix}_post += w * w_plastic * multiplier * {g_unit} * {factor}
             """
         else:
             on_pre_code = f"""
-            A_{mech_lower}_post += w * multiplier * {g_unit} * {factor}
-            B_{mech_lower}_post += w * multiplier * {g_unit} * {factor}
+            A_{mech_lower}{suffix}_post += w * multiplier * {g_unit} * {factor}
+            B_{mech_lower}{suffix}_post += w * multiplier * {g_unit} * {factor}
             """
 
         synapse = b2.Synapses(
@@ -1378,26 +1901,37 @@ class ReducedCalciumSomaDendrite(Model):
         synapse._mechanism_params = mechanism_params
         synapse._has_stdp = has_stdp
         synapse._factor = factor
+        synapse._compartment = "dend" if suffix else "soma"
 
         return synapse
 
+    def brian2_synapse_site(self, population: str, section: str) -> tuple[str, str]:
+        if section == "soma":
+            return "soma", "soma"
+        return ("dend" if population == "EXC" else "soma"), "dend"
+
     def brian2_noise_op(self, population_group, prng):
-        """Ornstein-Uhlenbeck noise via run_regularly (Euler-Maruyama)
+        """Ornstein-Uhlenbeck noise via run_regularly
 
         The OU process is separated from the main ODE system so that the
-        deterministic equations can use the GSL adaptive solver.  The noise
-        conductances are updated every dt with an explicit Euler-Maruyama step.
+        deterministic equations can use the GSL adaptive solver.
+
+        The update is the exact one Gfluct3 uses in the NEURON backend,
+
+            g <- g0 + (g - g0) * exp(-h/tau) + std * sqrt(1 - exp(-2h/tau)) * N(0,1)
+
+        rather than an Euler-Maruyama step. Both converge to the same process,
+        but only the exact form holds the stationary variance at ``std**2``
+        independently of the step, which is what lets a ``std_e``/``tau_e``
+        fitted under NEURON mean the same thing here.
         """
-        # Euler-Maruyama update for OU process at each timestep
-        # dg = -(g - g0)/tau * dt + amp * sqrt(2*dt/tau) * N(0,1)
-        noise_update = population_group.run_regularly(
+        return population_group.run_regularly(
             """
-            g_noise_e += -(g_noise_e - g_e0) / tau_e * (dt/ms) + amp_e * sqrt(2.0 * (dt/ms) / tau_e) * randn()
-            g_noise_i += -(g_noise_i - g_i0) / tau_i * (dt/ms) + amp_i * sqrt(2.0 * (dt/ms) / tau_i) * randn()
+            g_noise_e = g_e0 + (g_noise_e - g_e0) * exp(-(dt/ms) / tau_e) + amp_e * sqrt(1.0 - exp(-2.0 * (dt/ms) / tau_e)) * randn()
+            g_noise_i = g_i0 + (g_noise_i - g_i0) * exp(-(dt/ms) / tau_i) + amp_i * sqrt(1.0 - exp(-2.0 * (dt/ms) / tau_i)) * randn()
             """,
             dt=population_group.clock.dt,
         )
-        return noise_update
 
     def brian2_noise_configure(
         self,
@@ -1410,18 +1944,6 @@ class ReducedCalciumSomaDendrite(Model):
         tau_i=10.49,
         **kwargs,
     ):
-        """Configure Ornstein-Uhlenbeck noise for the two-compartment model.
-
-        The NEURON Gfluct3 applies conductance noise to each compartment:
-        - soma gets inhibitory noise only (g_i)
-        - dendrite gets excitatory noise only (g_e)
-
-        In brian2 we model this at the soma level for simplicity since the
-        noise coupling enters as I_input_s which includes both g_noise_e and g_noise_i.
-        The soma receives inhibitory fluctuations and the dendrite receives excitatory.
-        Since our equations wire g_noise_e and g_noise_i into the soma input,
-        we set: soma gets g_i (inhibitory), and we include excitatory through g_e.
-        """
         population_group.g_e0 = g_e0
         population_group.g_i0 = g_i0
         population_group.tau_e = tau_e
@@ -1436,24 +1958,5 @@ class ReducedCalciumSomaDendrite(Model):
         return self.neuron_default_noise(system)
 
     def brian2_default_weights(self, system: str):
-        neuron_weights = self.neuron_default_weights(system)
-        brian2_weights = {}
-        for k, v in neuron_weights.items():
-            # Parse: PRE_POST-section-mechanism-weight
-            parts = k.split("-")
-            pre_post = parts[0]  # e.g., "EXC_EXC"
-            if pre_post not in brian2_weights:
-                brian2_weights[pre_post] = 0.0
-            brian2_weights[pre_post] += v
-
-        return brian2_weights
-
-
-def _linoid(x, y):
-    """Safe linoid function matching NEURON's linoid"""
-    import math
-
-    if abs(x / y) < 1e-6:
-        return y * (1.0 - x / y / 2.0)
-    else:
-        return x / (math.exp(x / y) - 1.0)
+        """The NEURON weights, unchanged."""
+        return self.neuron_default_weights(system)

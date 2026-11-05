@@ -1,29 +1,42 @@
-import importlib
+import contextlib
+import hashlib
 import os
+from collections.abc import Mapping
 from functools import partial
 
 import numpy as np
 from dmosopt import config
 from machinable import Project
-from machinable.utils import find_subclass_in_module
+from machinable.config import Field as ConfigField
+from machinable.config import import_ref, to_dict
 from mpi4py import MPI
 from pydantic import Field
 
-from livn import io
-from livn.env import Env
-from livn.types import Model
+import livn
+from livn.parallel import finalize, partition
+from livn.utils import sentinel
+
+# NEURON compatible rank order
+os.environ.setdefault("DISTWQ_CONTROLLER_RANK", "-1")
+os.environ.setdefault("KERAS_BACKEND", "jax")
 
 _, Dmosopt = (
     Project(os.path.dirname(os.path.dirname(__file__)))
     .provider()
-    .on_resolve_element("interface.dmosopt")
+    .on_resolve_interface("interface.dmosopt")
 )
 
 live_envs = []
 
 
 class Evaluation:
-    def __init__(self):
+    def __init__(self, objectives=None, constraints=None, features=None):
+        self.declared = {
+            "objectives": None if objectives is None else list(objectives),
+            "constraints": None if constraints is None else list(constraints),
+            "features": None if features is None else list(features),
+        }
+        """What dmosopt will name each column, from `declared_names`."""
         self.features = {}
         self.objectives = {}
         self.constraints = {}
@@ -41,24 +54,45 @@ class Evaluation:
         self.constraints.setdefault(name, [])
         self.constraints[name].append(value)
 
-    def result(self):
-        objectives = []
-        features = []
+    def push_feature(self, name, feature):
+        self.features.setdefault(name, [])
+        self.features[name].append(feature)
 
-        for name in self.objectives:
-            objectives.append(np.mean(self.objectives[name]))
-            features.append(np.mean(self.features[name]))
+    def _order(self, kind: str, collected: dict) -> list:
+        declared = self.declared.get(kind)
+        if declared is None:
+            return list(collected)
+
+        missing = [name for name in declared if name not in collected]
+        unexpected = [name for name in collected if name not in declared]
+        if missing or unexpected:
+            raise ValueError(
+                f"the target declares {kind} {declared} but this evaluation "
+                f"produced {list(collected)}; dmosopt names the columns from "
+                f"the declaration, so the two have to agree (missing "
+                f"{missing}, unexpected {unexpected})"
+            )
+        return declared
+
+    def result(self):
+        objective_names = self._order("objectives", self.objectives)
+        feature_names = self._order("features", self.features)
+
+        objectives = [np.mean(self.objectives[name]) for name in objective_names]
+        features = [np.mean(self.features[name]) for name in feature_names]
 
         reduced_objectives = np.array(objectives)
         reduced_features = np.asarray(
-            [tuple(rf for rf in features)],
-            dtype=np.dtype([(name, np.float32) for name in self.features.keys()]),
+            [tuple(features)],
+            dtype=np.dtype([(name, np.float32) for name in feature_names]),
         )
 
         if len(self.constraints) > 0:
-            constraints = []
-            for name in sorted(self.constraints.keys()):
-                constraints.append(np.min(self.constraints[name]))
+            constraint_names = self._order("constraints", self.constraints)
+            constraints = [
+                float(np.quantile(self.constraints[name], 0.2))
+                for name in constraint_names
+            ]
 
             return {
                 0: (
@@ -74,26 +108,63 @@ class Evaluation:
         return {0: (reduced_objectives, reduced_features)}
 
 
+def declared_names(target) -> dict:
+    objectives = list(target.objective_names())
+    constraints = list(target.constraint_names())
+    return {
+        "objectives": objectives,
+        "constraints": constraints,
+        "features": objectives
+        + [n for n in target.observed_feature_names() if n not in objectives],
+    }
+
+
+def _target_for(target, system):
+    from systems.tune import resolve_target
+
+    target = resolve_target(target)
+    if system is not None and getattr(target, "system", sentinel) is None:
+        target.system = system
+    return target
+
+
+def _declared(c) -> dict:
+    params = c.config.dopt_params
+    return declared_names(_target_for(params.obj_fun_init_args.target, c.config.system))
+
+
 def objective_names(c):
-    target = config.import_object_by_path(
-        c.config.dopt_params.obj_fun_init_args.target
-    )()
-    return target.objective_names()
+    return _declared(c)["objectives"]
 
 
 def constraint_names(c):
-    target = config.import_object_by_path(
-        c.config.dopt_params.obj_fun_init_args.target
-    )()
-    return target.constraint_names()
+    return _declared(c)["constraints"]
 
 
 def feature_dtypes(c):
-    return [(f, np.float32) for f in objective_names(c)]
+    return [(f, np.float32) for f in _declared(c)["features"]]
 
 
-def get_model(model):
-    return find_subclass_in_module(importlib.import_module(model), base_class=Model)()
+def _build_env(target, system, model, comm, selection=None):
+    model = import_ref(model)
+    if hasattr(target, "build_env"):
+        if selection is not None:
+            raise ValueError(
+                f"{type(target).__name__} builds its own env, so it owns which "
+                "cells exist; set the selection through the target instead of "
+                "overriding it here"
+            )
+        return target.build_env(system, model, comm=comm)
+    env = livn.make(
+        {
+            "system": system,
+            "model": model,
+            "io": target.io() if hasattr(target, "io") else None,
+            "selection": selection,
+        },
+        comm=comm,
+    )
+    return target.init(env)
 
 
 def obj_fun_init(
@@ -101,47 +172,99 @@ def obj_fun_init(
     model,
     target,
     trials,
-    subworld_size,
+    ranks_per_env,
+    selection=None,
     worker=None,
+    local_directory=None,
 ):
-    env = Env(
-        system,
-        model=get_model(model) if model is not None else None,
-        io=io.MEA.from_json(os.path.join(system, "mea.json"), comm=False),
+    target = _target_for(target, system)
+    partition(int(ranks_per_env))
+    build = partial(
+        _build_env,
+        target,
+        model=model,
         comm=worker.merged_comm,
-        subworld_size=subworld_size,
+        selection=selection,
     )
-    env.init()
-    env.record_spikes()
-    env.record_membrane_current()
-
-    live_envs.append(env)
-
-    target = config.import_object_by_path(target)()
-
-    return partial(obj_fun, env=env, target=target, trials=trials)
-
-
-def controller_init(system, model, target, subworld_size):
-    env = Env(
-        system,
-        model=get_model(model) if model is not None else None,
-        io=io.MEA.from_json(os.path.join(system, "mea.json"), comm=False),
-        subworld_size=subworld_size,
+    return partial(
+        obj_fun,
+        worker=_Worker(target, system, build),
+        trials=trials,
+        local_directory=local_directory,
     )
 
-    live_envs.append(env)
+
+def controller_init(system, model, target, ranks_per_env):
+    del model, target, system
+    partition(int(ranks_per_env))
 
 
-def obj_fun(x, env, trials, target):
+class _Worker:
+    __slots__ = ("_build", "_env", "system", "target")
+
+    def __init__(self, target, system, build):
+        self.target = target
+        self.system = system
+        self._build = build
+        self._env = None
+        self._hold(self._build(self.system))
+
+    @property
+    def env(self):
+        if self._env is None:
+            self._hold(self._build(self.system))
+        return self._env
+
+    def evaluate_on(self, params):
+        held = self.env
+        env = self.target.env_for(held, params, self._build, self.release)
+        if env is not held:
+            self._hold(env)
+        return env
+
+    def _hold(self, env):
+        self._env = env
+        live_envs.append(env)
+
+    def release(self, env=None) -> None:
+        if env is None:
+            env = self._env
+        if env is None:
+            return
+        import gc
+
+        if env is self._env:
+            self._env = None
+        with contextlib.suppress(Exception):
+            env.close()
+        while env in live_envs:
+            live_envs.remove(env)
+        del env
+        gc.collect()
+
+    def close(self) -> None:
+        env = self._env
+        if env is not None and hasattr(env, "pc"):
+            with contextlib.suppress(Exception):
+                env.pc.done()
+        self.release(env)
+
+
+def obj_fun(x, worker, trials, local_directory=None):
     results = {}
     constraints = {}
+    observed = {}
+    target = worker.target
 
     for _ in range(trials):
-        env.clear()
-        env.set_params(target.transform_params(x))
+        params = target.transform_params(x, model=getattr(worker.env, "model", None))
 
-        objectives_dict, constraints_dict = target(env)
+        env = worker.evaluate_on(x)
+        env.set_params(params)
+
+        objectives_dict, constraints_dict = target(
+            env, params=x, directory=local_directory
+        )
 
         for name, val in objectives_dict.items():
             results.setdefault(name, [])
@@ -151,13 +274,21 @@ def obj_fun(x, env, trials, target):
             constraints.setdefault(name, [])
             constraints[name].append(val)
 
-    return results, constraints
+        for name, val in target.observed_features().items():
+            observed.setdefault(name, [])
+            observed[name].append(val)
+
+    return results, constraints, observed, declared_names(target)
 
 
 def obj_reduce(payload):
-    evaluation = Evaluation()
-
-    objectives_dict, constraints_dict = payload[-1][0]
+    result = payload[-1][0]
+    objectives_dict, constraints_dict = result[0], result[1]
+    observed_dict = result[2] if len(result) > 2 else {}
+    declared = result[3] if len(result) > 3 else {}
+    evaluation = Evaluation(
+        **{k: declared.get(k) for k in ("objectives", "constraints", "features")}
+    )
 
     for name, trials in objectives_dict.items():
         for objective, feature in trials:
@@ -167,20 +298,25 @@ def obj_reduce(payload):
         for constraint_value, feature in trials:
             evaluation.push_constraint(name, constraint_value, feature)
 
+    for name, values in observed_dict.items():
+        for value in values:
+            evaluation.push_feature(name, value)
+
     return evaluation.result()
 
 
 class Sopt(Dmosopt):
     class Config(Dmosopt.Config):
+        system: str | int | dict | None = ConfigField(None, identifying=False)
         dopt_params: dict = Field(
             default_factory=lambda: {
                 "opt_id": "default",
                 "obj_fun_init_name": "interface.sopt.obj_fun_init",
                 "obj_fun_init_args": {
-                    "system": "???",
+                    # system: injected at dispatch
                     "model": "???",
                     "target": "???",
-                    "subworld_size": "${...nprocs_per_worker}",
+                    "ranks_per_env": "${...nprocs_per_worker}",
                 },
                 # "objective_names": "${oc.dict.keys: .obj_fun_init_args.target_rates}",
                 "objective_names": "interface.sopt.objective_names",
@@ -188,8 +324,7 @@ class Sopt(Dmosopt):
                 "feature_dtypes": "interface.sopt.feature_dtypes",
                 "controller_init_fun_name": "interface.sopt.controller_init",
                 "controller_init_fun_args": {
-                    "subworld_size": "${...nprocs_per_worker}",
-                    "system": "${..obj_fun_init_args.system}",
+                    "ranks_per_env": "${...nprocs_per_worker}",
                     "model": "${..obj_fun_init_args.model}",
                     "target": "${..obj_fun_init_args.target}",
                 },
@@ -216,6 +351,61 @@ class Sopt(Dmosopt):
         )
         ranks: int = -1
 
+    def on_compute_predicate(self):
+        return {**self._system_predicate(), **self._problem_predicate()}
+
+    def _system_predicate(self):
+        system = self.config.system
+        if system is None:
+            return {}
+        if isinstance(system, int):
+            return {"system": f"{system} cell" + ("s" if system != 1 else "")}
+        if isinstance(system, Mapping):
+            counts = to_dict(system)
+            return {
+                "system": ", ".join(
+                    f"{n} {population} cell" + ("s" if n != 1 else "")
+                    for population, n in counts.items()
+                )
+            }
+        return super().on_compute_predicate()
+
+    def _problem_predicate(self):
+        try:
+            spec = self.config.dopt_params.obj_fun_init_args.target
+            # "???" until dispatch injects the real one
+            target = _target_for(spec, None) if spec and spec != "???" else None
+        except Exception:
+            target = None
+        if target is None:
+            return {}
+
+        def names(attr):
+            fn = getattr(target, attr, None)
+            try:
+                return list(fn()) if callable(fn) else []
+            except Exception:
+                return []
+
+        objectives, constraints = names("objective_names"), names("constraint_names")
+        try:
+            space = sorted(target.search_space().items())
+        except Exception:
+            space = []
+        if not objectives and not constraints and not space:
+            return {}
+
+        canonical = repr((objectives, constraints, space)).encode()
+        return {
+            "objectives": ", ".join(objectives),
+            "problem": hashlib.sha256(canonical).hexdigest()[:8],
+        }
+
+    def __call__(self) -> None:
+        args = self.config.dopt_params.setdefault("obj_fun_init_args", {})
+        args["local_directory"] = self.local_directory()
+        return super().__call__()
+
     def evaluate_objective_at(self, x, verbose=False, **reduce_kwargs):
         import logging
 
@@ -239,7 +429,7 @@ class Sopt(Dmosopt):
         if "obj_fun_init_name" in self.config.dopt_params:
             kwargs = dict(self.config.dopt_params.obj_fun_init_args)
             kwargs["worker"] = worker
-            kwargs["subworld_size"] = size
+            kwargs["ranks_per_env"] = size
             obj_fun = config.import_object_by_path(
                 self.config.dopt_params.obj_fun_init_name
             )(**kwargs)
@@ -265,6 +455,7 @@ class Sopt(Dmosopt):
             if hasattr(env, "pc"):
                 env.pc.done()
             env.close()
+        finalize()
 
     def on_after_dispatch(self, success: bool):
         if success:

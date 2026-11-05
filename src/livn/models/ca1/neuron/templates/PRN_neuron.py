@@ -1,5 +1,5 @@
-from neuron import h
 import numpy as np
+from neuron import h
 
 
 class PRN:
@@ -35,7 +35,7 @@ class PRN:
     def set_default_parameters(self):
         self.pp = 0.5  # proportion of area taken up by soma
         self.Ltotal = 400 / np.pi  # total length of compartments
-        self.gc = 10.5  # mS/cm2; Ra in ohm-cm
+        self.gc_mS_per_cm2 = 10.5  # mS/cm2; Ra in ohm-cm
 
         self.global_e_pas = -60
         self.soma_g_pas = 0.0001
@@ -56,7 +56,7 @@ class PRN:
     def set_parameters(self, params):
         self.pp = params.get("pp")
         self.Ltotal = params.get("Ltotal")
-        self.gc = params.get("gc")
+        self.gc_mS_per_cm2 = params.get("gc_mS_per_cm2")
 
         self.global_diam = params.get("global_diam")
         self.global_cm = params.get("global_cm")
@@ -117,14 +117,19 @@ class PRN:
 
     def init_ic(self, v_init):
         h.finitialize(v_init)
-        self.soma.ic_constant = -(h.ina + h.ik + h.i_pas)
+        self.measure_ic()
+
+    def measure_ic(self):
+        seg = self.soma(0.5)
+        self.soma.ic_constant = -(seg.ina + seg.ik + seg.i_pas)
 
     def biophys(self):
         # Set global parameters
         for sec in [self.soma, self.dend]:
             sec.Ra = 1
             sec.Ra = (
-                1e-6 / (self.gc / self.pp * (h.area(0.5, sec=sec) * 1e-8) * 1e-3)
+                1e-6
+                / (self.gc_mS_per_cm2 / self.pp * (h.area(0.5, sec=sec) * 1e-8) * 1e-3)
             ) / (2 * h.ri(0.5, sec=sec))
             sec.cm = self.global_cm
 
@@ -160,17 +165,26 @@ class PRN:
         self.dend.gmax_KCa_PR = self.dend_gmax_KCa
 
     def position(self, x, y, z):
-        xx = yy = zz = 0
-        for sec in [self.soma, self.dend]:
+        soma = self.soma
+        if soma.n3d() == 0:
+            # a template that states only L and diam has no points until
+            # define_shape lays it out; lay it out now so there is an offset
+            h.define_shape()
+            if soma.n3d() == 0:
+                return
+        dx = x - soma.x3d(0)
+        dy = y - soma.y3d(0)
+        dz = z - soma.z3d(0)
+        for sec in (self.soma, self.dend):
             for i in range(sec.n3d()):
                 h.pt3dchange(
                     i,
-                    x - xx + sec.x3d(i),
-                    y - yy + sec.y3d(i),
-                    z - zz + sec.z3d(i),
+                    sec.x3d(i) + dx,
+                    sec.y3d(i) + dy,
+                    sec.z3d(i) + dz,
                     sec.diam3d(i),
+                    sec=sec,
                 )
-        xx, yy, zz = x, y, z
 
     def is_art(self):
         return False

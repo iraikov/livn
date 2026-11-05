@@ -1,4 +1,3 @@
-import functools
 import os
 
 import numpy as np
@@ -7,8 +6,15 @@ from livn.types import Model
 
 
 class PinskyRinzel(Model):
-    @functools.cache
     def section_y_offsets(self, population=None):
+        # A per-instance dict rather than @functools.cache, which keys on `self`
+        # and so keeps every model instance alive for the life of the process.
+        cache = self.__dict__.setdefault("_section_y_offsets_cache", {})
+        if population not in cache:
+            cache[population] = self._compute_section_y_offsets(population)
+        return cache[population]
+
+    def _compute_section_y_offsets(self, population=None):
         if population is None:
             return np.array([])
 
@@ -22,7 +28,7 @@ class PinskyRinzel(Model):
             # soma.wholetree() for the PyramidalCellBilash topology with
             # lengths from PyramidalCellBilash.geom()
             section_tree = [
-                # (name, length_um, parent_index)
+                # (name, length, parent_index)
                 ("soma", 10, -1),  # 0  (-1 = root)
                 ("hillock", 20, 0),  # 1
                 ("ais", 10, 1),  # 2
@@ -77,13 +83,13 @@ class PinskyRinzel(Model):
 
         # interneurons: 2 compartments (soma + dend)
         cell_config = self.neuron_cell_config()
-        config_key = population[:2] if population.startswith("IS") else population
+        config_key = self.cell_config_key(population)
         if config_key not in cell_config:
             return np.array([])
         Ltotal = cell_config[config_key]["PinskyRinzel"]["Ltotal"]
         return np.array([0.0, Ltotal / 2.0])
 
-    def stimulus_coordinates(self, neuron_coordinates, population=None):
+    def stimulus_coordinates(self, neuron_coordinates, population=None, gids=None):
         neuron_coordinates = np.asarray(neuron_coordinates)
         offsets = self.section_y_offsets(population)
         if len(offsets) == 0:
@@ -93,8 +99,14 @@ class PinskyRinzel(Model):
         coords[:, 2] += np.tile(offsets, n)
         return coords
 
-    def recording_coordinates(self, neuron_coordinates, population=None):
+    def recording_coordinates(self, neuron_coordinates, population=None, gids=None):
         return self.stimulus_coordinates(neuron_coordinates, population=population)
+
+    def neuron_refractory_period(self) -> float:
+        return 0.0
+
+    def neuron_celsius(self) -> float:
+        return 35.0
 
     def neuron_template_directory(self):
         return os.path.join(os.path.dirname(__file__), "neuron", "templates")
@@ -102,13 +114,90 @@ class PinskyRinzel(Model):
     def neuron_mechanisms_directory(self):
         return os.path.join(os.path.dirname(__file__), "neuron", "mechanisms")
 
+    def cell_config_key(self, population: str) -> str:
+        """The ``neuron_cell_config`` key holding this population's parameters.
+
+        IS1/IS2/IS3 share one fitted parameter set under ``IS``.
+        """
+        return "IS" if population.startswith("IS") else population
+
+    def interneuron_populations(self) -> list[str]:
+        """CA1 interneuron populations, i.e. every non-PYR population with a
+        fitted reduced-cell parameter set (CA2/CA3/EC have none and stay
+        external spike sources)."""
+        return [
+            "AAC",
+            "BS",
+            "CCKBC",
+            "IS1",
+            "IS2",
+            "IS3",
+            "IVY",
+            "NGFC",
+            "OLM",
+            "PVBC",
+            "SCA",
+        ]
+
+    def section_name(self, population: str, section: str) -> str:
+        return "apical" if section == "dend" else section
+
+    def neuron_cells(self):
+        from livn.backend.neuron.cells import (
+            SWC_APICAL,
+            SWC_BASAL,
+            SWC_SOMA,
+            MorphologyCell,
+            ReducedCell,
+            axon_spike_site,
+        )
+        from livn.models.ca1.neuron.templates.PR_neuron import PR
+        from livn.models.ca1.neuron.templates.PRN_neuron import PRN
+        from livn.models.ca1.neuron.templates.PyramidalCellBilash import (
+            PyramidalCell,
+        )
+
+        def make_pyr(morphology=None):
+            template = PyramidalCell()
+            section, x = axon_spike_site(template)
+            return MorphologyCell.from_template(
+                template, threshold=-30.0, spike_section=section, spike_x=x
+            )
+
+        factories = {"PYR": make_pyr}
+
+        sec_types = {
+            SWC_SOMA: self.section_name("", "soma"),
+            SWC_APICAL: self.section_name("", "apical"),
+            SWC_BASAL: self.section_name("", "basal"),
+        }
+        cell_config = self.neuron_cell_config()
+        for population in self.interneuron_populations():
+            params = cell_config[self.cell_config_key(population)]["PinskyRinzel"]
+            template = PR if "dend_gmax_KAHP" in params else PRN
+
+            def make_interneuron(morphology=None, template=template, params=params):
+                cell = template({"PinskyRinzel": params})
+                if "ic_constant" in params:
+                    cell.soma.ic_constant = float(params["ic_constant"])
+                return ReducedCell(
+                    cell,
+                    threshold=params["V_threshold"],
+                    sec_types=sec_types,
+                )
+
+            factories[population] = make_interneuron
+
+        return factories
+
     def neuron_celltypes(self, celltypes):
         params = self.neuron_cell_config()
         for k in celltypes:
             if "template" in celltypes[k] and celltypes[k]["template"] != "VecStim":
                 del celltypes[k]["template"]
-            if k in params:
-                celltypes[k]["mechanism"] = params[k]
+            key = self.cell_config_key(k)
+            if key in params:
+                celltypes[k]["mechanism"] = params[key]
 
     def neuron_synapse_mechanisms(self):
         return {
@@ -131,6 +220,7 @@ class PinskyRinzel(Model):
                 "mech_params": ["tau_rise", "tau_decay", "e"],
                 "netcon_params": {"weight": 0, "g_unit": 1},
                 "netcon_state": {},
+                "shared": True,
             },
             "LinExp2SynNMDA": {
                 "mech_file": "lin_exp2synNMDA.mod",
@@ -145,6 +235,58 @@ class PinskyRinzel(Model):
                 ],
                 "netcon_params": {"weight": 0, "g_unit": 1},
                 "netcon_state": {},
+                "shared": True,
+            },
+            "LinExp2SynAMPANMDA": {
+                "mech_file": "lin_exp2syn_ampa_nmda.mod",
+                "shared": True,
+                "channels": [
+                    {
+                        "mechanism": "LinExp2Syn",
+                        "mech_params": {
+                            "tau_rise": "tau_rise",
+                            "tau_decay": "tau_decay",
+                            "e": "e",
+                        },
+                    },
+                    {
+                        "mechanism": "LinExp2SynNMDA",
+                        "netcon_offset": 2,
+                        "mech_params": {
+                            "tau_rise": "nmda_tau_rise",
+                            "tau_decay": "nmda_tau_decay",
+                            "e": "nmda_e",
+                            "mg": "mg",
+                            "Kd": "Kd",
+                            "gamma": "gamma",
+                            "vshift": "vshift",
+                            "pf": "pf",
+                        },
+                    },
+                ],
+            },
+            "LinExp2SynPair": {
+                "mech_file": "lin_exp2syn_pair.mod",
+                "shared": True,
+                "channels": [
+                    {
+                        "mechanism": "LinExp2Syn",
+                        "mech_params": {
+                            "tau_rise": "tau_rise",
+                            "tau_decay": "tau_decay",
+                            "e": "e",
+                        },
+                    },
+                    {
+                        "mechanism": "LinExp2Syn",
+                        "netcon_offset": 2,
+                        "mech_params": {
+                            "tau_rise": "tau_rise2",
+                            "tau_decay": "tau_decay2",
+                            "e": "e2",
+                        },
+                    },
+                ],
             },
             "SatExp2Syn": {
                 "mech_file": "sat_exp2syn.mod",
@@ -404,7 +546,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_Ca": 0.881352961063385,
                     "dend_gmax_KCa": 0.9146328568458557,
                     "e_pas": -62,
-                    "gc": 31.347007751464844,
+                    "gc_mS_per_cm2": 31.347007751464844,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": -0.02939414605498314,
@@ -426,7 +568,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_Ca": 0.7672075629234314,
                     "dend_gmax_KCa": 0.449164479970932,
                     "e_pas": -62,
-                    "gc": 7.503277778625488,
+                    "gc_mS_per_cm2": 7.503277778625488,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": -0.0005428391741588712,
@@ -451,7 +593,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_KAHP": 0.1770450323820114,
                     "dend_gmax_KCa": 0.031563084572553635,
                     "e_pas": -62,
-                    "gc": 40.024681091308594,
+                    "gc_mS_per_cm2": 40.024681091308594,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": 0.009580999666592493,
@@ -476,7 +618,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_KAHP": 0.24445414543151855,
                     "dend_gmax_KCa": 0.02163669839501381,
                     "e_pas": -72.0,
-                    "gc": 50.0,
+                    "gc_mS_per_cm2": 50.0,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": 0.00891246646642685,
@@ -501,7 +643,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_KAHP": 0.6957618594169617,
                     "dend_gmax_KCa": 0.8945456743240356,
                     "e_pas": -62,
-                    "gc": 1.2968807220458984,
+                    "gc_mS_per_cm2": 1.2968807220458984,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": -0.008129703172385774,
@@ -523,7 +665,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_Ca": 0.7583686113357544,
                     "dend_gmax_KCa": 1.0,
                     "e_pas": -62,
-                    "gc": 12.292240142822266,
+                    "gc_mS_per_cm2": 12.292240142822266,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": -0.0005428391741588712,
@@ -545,7 +687,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_Ca": 0.6601570844650269,
                     "dend_gmax_KCa": 0.9620280861854553,
                     "e_pas": -62,
-                    "gc": 48.11438751220703,
+                    "gc_mS_per_cm2": 48.11438751220703,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": -0.01663380116224289,
@@ -567,7 +709,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_Ca": 0.6907804012298584,
                     "dend_gmax_KCa": 0.9000998139381409,
                     "e_pas": -62,
-                    "gc": 14.589327812194824,
+                    "gc_mS_per_cm2": 14.589327812194824,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": 0.007034894544631243,
@@ -589,7 +731,7 @@ class PinskyRinzel(Model):
                     "dend_gmax_Ca": 0.8999999761581421,
                     "dend_gmax_KCa": 0.7960770130157471,
                     "e_pas": -62,
-                    "gc": 50.0,
+                    "gc_mS_per_cm2": 50.0,
                     "global_cm": 3.0,
                     "global_diam": 10.0,
                     "ic_constant": -0.018395932391285896,

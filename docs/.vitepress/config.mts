@@ -22,6 +22,7 @@ export default defineConfig({
             { text: "Guide", link: "/guide/getting-started" },
             { text: "Models", link: "/models/" },
             { text: "Systems", link: "/systems/" },
+            { text: "Optimization", link: "/optimization/" },
             { text: "Examples", link: "/examples/" },
         ],
 
@@ -37,6 +38,7 @@ export default defineConfig({
                 {
                     text: "Concepts",
                     items: [
+                        { text: "Units", link: "/guide/concepts/units" },
                         { text: "Environment", link: "/guide/concepts/env" },
                         { text: "Systems", link: "/guide/concepts/system" },
                         { text: "Models", link: "/guide/concepts/model" },
@@ -52,6 +54,7 @@ export default defineConfig({
                         { text: "Plasticity", link: "/guide/advanced/plasticity" },
                         { text: "Optical Stimulation", link: "/guide/advanced/optical-stimulation" },
                         { text: "Decoding pipelines", link: "/guide/advanced/decoding-pipelines" },
+                        { text: "Recording sessions", link: "/guide/advanced/recording-sessions" },
                         { text: "Distributed Environment", link: "/guide/advanced/distributed" },
                         { text: "Custom Backends", link: "/guide/advanced/custom-backends" },
                         { text: "Gymnasium Integration", link: "/guide/advanced/gymnasium" },
@@ -69,7 +72,6 @@ export default defineConfig({
                         { text: "Tuning systems", link: "/systems/tuning" },
                         { text: "Generating datasets", link: "/systems/sampling" },
                         { text: "Using HSDS", link: "/systems/hsds" },
-                        { text: "WebUI", link: "/ui" },
                     ],
                 },
             ],
@@ -80,15 +82,25 @@ export default defineConfig({
                         { text: "livn models", link: "/models/" },
                         { text: "RCSD (default)", link: "/models/rcsd" },
                         { text: "CA1", link: "/models/ca1" },
+                        { text: "GLIF", link: "/models/glif" },
                         { text: "Izhikevich", link: "/models/izhikevich" },
-                        { text: "LIF", link: "/models/lif" },
-                        { text: "SLIF", link: "/models/slif" },
                     ],
                 },
                 {
                     text: "Plasticity",
                     items: [
                         { text: "STDP", link: "/models/plasticity/stdp" },
+                    ],
+                },
+            ],
+            "/optimization/": [
+                {
+                    text: "Optimization",
+                    items: [
+                        { text: "Overview", link: "/optimization/" },
+                        { text: "Metrics", link: "/optimization/metrics" },
+                        { text: "Losses", link: "/optimization/losses" },
+                        { text: "Fit", link: "/optimization/fit" },
                     ],
                 },
             ],
@@ -104,6 +116,10 @@ export default defineConfig({
                             link: "/examples/differentiable",
                         },
                         {
+                            text: "Fitting Parameters",
+                            link: "/examples/fitting",
+                        },
+                        {
                             text: "STDP Training",
                             link: "/examples/stdp-training",
                         },
@@ -116,6 +132,7 @@ export default defineConfig({
                     items: [
                         { text: "via uv (recommended)", link: "/installation/" },
                         { text: "Building parallel HDF5", link: "/installation/phdf5" },
+                        { text: "NVIDIA GPUs (Linux)", link: "/installation/nvidia-gpu" },
                     ],
                 },
                 {

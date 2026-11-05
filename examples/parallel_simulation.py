@@ -1,32 +1,41 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "livn[neuron] @ git+https://github.com/livn-org/livn.git",
+#   "livn @ git+https://github.com/livn-org/livn.git",
+#   "neuron>=9.0.0",
+#   "mpi4py>=4.0.0",
+#   "neuroh5 @ git+https://github.com/iraikov/neuroh5.git@ae0c4b3",
 # ]
 # ///
 import os
-import numpy as np
+
 import matplotlib.pyplot as plt
+import numpy as np
 
 os.environ["LIVN_BACKEND"] = "neuron"
 
+from livn.conditions import Conditions
 from livn.env import Env
 from livn.env.logging import with_progress_logging
-from livn.system import predefined
+from livn.io import MEA, electrode_array_coordinates_for_area
+from livn.system import NeuroH5System, fetch
 from livn.utils import P
 
+system = NeuroH5System(fetch("EI"))  # downloads once, then reuses
+(xmin, ymin, _), (xmax, ymax, _) = system.bounding_box
+mea = MEA(electrode_array_coordinates_for_area(400, ((xmin, ymin), (xmax, ymax))))
 
-env = Env(predefined("EI1")).init()
+env = Env(system, io=mea).init()
 
 env.apply_model_defaults()
-env.record_spikes()
-env.record_voltage()
-env.record_membrane_current()
+env = env.record_spikes()
+env = env.record_voltage()
+env = env.record_membrane_current()
 
 
 warmup = 0
-trial_length = 30_000
-t_stim = 500
+trial_length = 100
+t_stim = 20
 t_end = warmup + trial_length
 
 
@@ -40,7 +49,9 @@ stimulus = env.cell_stimulus(inputs)
 it, t, iv, v, im, mm = with_progress_logging(env).run(t_end, stimulus=stimulus)
 
 # per-rank electrode potential, sum-reduced
-p = P.reduce_sum(env.potential_recording(mm), all=True)
+p = P.reduce_sum(
+    env.potential_recording(conditions=Conditions(membrane_currents_uA=mm)), all=True
+)
 
 it, t = it[t >= warmup], t[t >= warmup] - warmup
 t_end = t_end - warmup
@@ -70,9 +81,7 @@ if P.is_root():
     fig = plt.figure(figsize=(12, 6))
 
     for channel in cit:
-        i = cit[channel]
-        t = ct[channel]
-        plt.plot(t, i, ".", ms=1, label=channel)
+        plt.plot(ct[channel], cit[channel], ".", ms=1, label=channel)
 
     plt.legend()
     plt.ylabel("Channel")
@@ -107,7 +116,7 @@ if P.is_root():
     ax.scatter(t, it, s=30, marker="|", linewidths=1.2, color="black")
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Neuron gid")
-    ax.set_title("Spike raster plot")
+    ax.set_title("Spike raster MFR=" + str(len(t) / len(set(it.tolist()))))
     ax.set_yticks(np.unique(it))
     ax.grid(True, axis="x", alpha=0.3)
     plt.tight_layout()

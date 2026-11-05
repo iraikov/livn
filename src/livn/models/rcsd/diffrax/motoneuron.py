@@ -1,11 +1,19 @@
 import math
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import diffrax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array
-from typing import Any, Mapping, Sequence, Optional, Tuple, Union
+
+from livn.models.opsins.chr2 import (
+    CHR2_DEFAULTS,
+    CHR2_INITIAL,
+    chr2_current,
+    chr2_derivatives,
+)
 
 
 def array_to_dict(params: Sequence) -> Mapping[str, float]:
@@ -13,7 +21,7 @@ def array_to_dict(params: Sequence) -> Mapping[str, float]:
     order = [
         "pp",
         "Ltotal",
-        "gc",
+        "gc_mS_per_cm2",
         "global_diam",
         "global_cm",
         "soma_gmax_Na",
@@ -53,7 +61,7 @@ class BoothRinzelKiehn(eqx.Module):
 
     C: float
     cm_ratio: float  # soma cm = C * cm_ratio
-    gc: float
+    gc_mS_per_cm2: float
     p: float
     Kd: float
     f: float
@@ -102,11 +110,8 @@ class BoothRinzelKiehn(eqx.Module):
     ic_constant: float
     ic_constant_d: float
 
-    # Resting potential used to seed init_ic mirroring NEURON's
-    # BRK template behaviour: cell.init_ic(V_rest) evaluates the
-    # ionic currents at V_rest and pins ic_constant so the
-    # quiescent membrane is balanced at that voltage
     V_rest: float
+    V_hold: float
 
     celsius: float
     cao: float
@@ -115,16 +120,16 @@ class BoothRinzelKiehn(eqx.Module):
     T_kelvin: float
     F_const: float
 
-    solver: Union[diffrax.AbstractSolver, str] = eqx.field(static=True)
+    solver: diffrax.AbstractSolver | str = eqx.field(static=True)
     max_steps: int = eqx.field(static=True)
 
     E_syn_exc: float
     E_syn_inh: float
 
-    input_mode: str = eqx.field(static=True)
+    input_mode: str | tuple[str, ...] = eqx.field(static=True)
 
     # RhO3c 3-state opsin parameters (Nikolic et al. 2009)
-    opsin_g0: float = eqx.field(static=True)  # pS
+    opsin_g0_pS: float = eqx.field(static=True)  # pS
     opsin_E_rev: float = eqx.field(static=True)  # mV
     opsin_k_a: float = eqx.field(static=True)  # activation rate scaling (/ms)
     opsin_k_r: float = eqx.field(static=True)  # recovery rate scaling (/ms)
@@ -136,6 +141,11 @@ class BoothRinzelKiehn(eqx.Module):
     opsin_v0: float = eqx.field(static=True)  # voltage-dependence scale (mV)
     opsin_v1: float = eqx.field(static=True)  # voltage-dependence amplitude
     opsin_E_photon: float = eqx.field(static=True)  # energy per photon (mW·s)
+
+    opsin: str = eqx.field(static=True)
+    chr2_gmax: float
+    chr2_params: tuple[tuple[str, float], ...] = eqx.field(static=True)
+    opsin_celsius: float = eqx.field(static=True)
 
     def set_default_parameters(self) -> None:
         # Conductances (mho/cm^2)
@@ -151,7 +161,7 @@ class BoothRinzelKiehn(eqx.Module):
 
         self.C = 3.0  # uF/cm^2 - global_cm
         self.cm_ratio = 1.0  # NEURON BRK soma scale: soma.cm = C * cm_ratio
-        self.gc = 10.5  # coupling conductance (mS/cm^2)
+        self.gc_mS_per_cm2 = 10.5  # coupling conductance (mS/cm^2)
         self.p = 0.5  # proportion of area taken up by soma (pp)
 
         # Calcium-activated K channel affinity.
@@ -208,6 +218,7 @@ class BoothRinzelKiehn(eqx.Module):
         self.ic_constant = 0.0
         self.ic_constant_d = 0.0
         self.V_rest = -60.0
+        self.V_hold = -60.0
 
         # Temperature-related constants for GHK formulation
         self.celsius = 6.3
@@ -229,7 +240,7 @@ class BoothRinzelKiehn(eqx.Module):
         self.input_mode = "conductance"
 
         # RhO3c 3-state opsin defaults (Nikolic et al. 2009)
-        self.opsin_g0 = 1.0  # pS
+        self.opsin_g0_pS = 1.0  # pS
         self.opsin_E_rev = 0.0  # mV
         self.opsin_k_a = 0.28  # /ms
         self.opsin_k_r = 0.28  # /ms
@@ -240,8 +251,13 @@ class BoothRinzelKiehn(eqx.Module):
         self.opsin_phi_m = 1e16  # photons/s·mm²
         self.opsin_v0 = 43.0  # mV
         self.opsin_v1 = 17.1  # mV (auto-calc: (70+E)/(exp((70+E)/v0)-1))
-        wavelength_nm = 473.0
-        self.opsin_E_photon = 6.626e-34 * 3e8 / (wavelength_nm * 1e-9) * 1e3
+        wavelength = 473.0
+        self.opsin_E_photon = 6.626e-34 * 3e8 / (wavelength * 1e-9) * 1e3
+
+        self.opsin = "RhO3c"
+        self.chr2_gmax = CHR2_DEFAULTS["gmax"]
+        self.chr2_params = tuple(CHR2_DEFAULTS.items())
+        self.opsin_celsius = 23.0
 
     def set_parameters(self, params: Mapping[str, Any]) -> None:
         """
@@ -252,7 +268,7 @@ class BoothRinzelKiehn(eqx.Module):
         params : dict
             - pp -> p
             - Ltotal -> Ltotal
-            - gc -> gc
+            - gc_mS_per_cm2 -> gc_mS_per_cm2
             - global_diam -> global_diam
             - global_cm -> C
             - e_pas, global_e_pas -> Eleak
@@ -275,8 +291,8 @@ class BoothRinzelKiehn(eqx.Module):
             self.p = float(get("pp"))
         if get("Ltotal") is not None:
             self.Ltotal = float(get("Ltotal"))
-        if get("gc") is not None:
-            self.gc = float(get("gc"))
+        if get("gc_mS_per_cm2") is not None:
+            self.gc_mS_per_cm2 = float(get("gc_mS_per_cm2"))
         if get("global_diam") is not None:
             self.global_diam = float(get("global_diam"))
         if get("global_cm") is not None:
@@ -344,18 +360,41 @@ class BoothRinzelKiehn(eqx.Module):
             self.ic_constant_d = float(get("ic_constant_d"))
         if get("V_rest") is not None:
             self.V_rest = float(get("V_rest"))
+            self.V_hold = self.V_rest  # until V_hold says otherwise, below
+        if get("V_hold") is not None:
+            self.V_hold = float(get("V_hold"))
+
+        # Opsin
+        if get("opsin") is not None:
+            if get("opsin") not in ("RhO3c", "ChR2H134R"):
+                raise ValueError(
+                    f"opsin must be 'RhO3c' or 'ChR2H134R', got {get('opsin')!r}"
+                )
+            self.opsin = str(get("opsin"))
+        if get("opsin_params") is not None and self.opsin == "ChR2H134R":
+            merged = dict(self.chr2_params)
+            for name, value in dict(get("opsin_params")).items():
+                if name not in merged:
+                    raise KeyError(f"ChR2H134R has no parameter {name!r}")
+                merged[name] = float(value)
+            self.chr2_gmax = merged["gmax"]
+            self.chr2_params = tuple(merged.items())
+        if get("opsin_celsius") is not None:
+            self.opsin_celsius = float(get("opsin_celsius"))
 
         # Input mode
         if get("input_mode") is not None:
             mode = get("input_mode")
-            if mode not in ("current_density", "conductance", "current", "irradiance"):
+            modes = (mode,) if isinstance(mode, str) else tuple(mode)
+            known = ("current_density", "conductance", "current", "irradiance")
+            if not modes or any(m not in known for m in modes):
                 raise ValueError(
                     f"input_mode must be 'current_density', 'conductance', "
-                    f"'current', or 'irradiance', got {mode}"
+                    f"'current', or 'irradiance', or a tuple of them, got {mode}"
                 )
-            self.input_mode = mode
+            self.input_mode = mode if isinstance(mode, str) else modes
 
-    def __init__(self, params: Optional[Any] = None, key=None):
+    def __init__(self, params: Any | None = None, key=None):
         self.set_default_parameters()
         ic_provided_s = False
         ic_provided_d = False
@@ -380,14 +419,14 @@ class BoothRinzelKiehn(eqx.Module):
                 )
 
         self.T_kelvin = self.celsius + 273.15
-        self.ENa = self._nernst(self.nai, self.nao, 1.0)
-        self.EK = self._nernst(self.ki, self.ko, 1.0)
+        self.ENa = float(self._nernst(self.nai, self.nao, 1.0))
+        self.EK = float(self._nernst(self.ki, self.ko, 1.0))
 
-        ic_s, _ic_d = self._init_ic_values(self.V_rest)
+        ic_s, ic_d = self._init_ic_values(self.V_hold)
         if not ic_provided_s:
             self.ic_constant = float(ic_s)
         if not ic_provided_d:
-            self.ic_constant_d = 0.0
+            self.ic_constant_d = float(ic_d)
 
     def _nernst(self, ci: float, co: float, valence: float) -> float:
         T_kelvin = self.celsius + 273.15
@@ -398,7 +437,7 @@ class BoothRinzelKiehn(eqx.Module):
             * math.log(co / ci)
         )
 
-    def _init_ic_values(self, V: float) -> Tuple[float, float]:
+    def _init_ic_values(self, V: float) -> tuple[float, float]:
         cai0 = 1e-5
 
         minf = 1.0 / (1.0 + math.exp(-(V + 35.0) / 7.8))
@@ -413,10 +452,7 @@ class BoothRinzelKiehn(eqx.Module):
 
         def _ghk(v, ci, co, factor):
             nu = v / factor
-            if abs(nu) < 1e-4:
-                efun = 1.0 - nu / 2.0
-            else:
-                efun = nu / (math.exp(nu) - 1.0)
+            efun = 1.0 - nu / 2.0 if abs(nu) < 0.0001 else nu / (math.exp(nu) - 1.0)
             return -factor * (1.0 - (ci / co) * math.exp(nu)) * efun
 
         ghk_s = _ghk(V, cai0, self.cao, fN)
@@ -439,23 +475,28 @@ class BoothRinzelKiehn(eqx.Module):
         ic_d = -(IKD + ICaD_N + ICaD_L + IleakD)
         return ic_s, ic_d
 
-    def _geometry(self) -> Tuple[Array, Array, Array, Array]:
+    def _geometry(self) -> tuple[Array, Array, Array, Array]:
         diam_cm = self.global_diam * 1e-4
         L_total_cm = self.Ltotal * 1e-4
         area_total = jnp.pi * diam_cm * L_total_cm
         area_s = self.p * area_total
         area_d = (1.0 - self.p) * area_total
 
-        g_c_s = 2.0 * self.gc * (1.0 - self.p) / self.p * 1e-3
-        g_c_d = 2.0 * self.gc * 1e-3
+        g_c_s = 2.0 * self.gc_mS_per_cm2 * (1.0 - self.p) / self.p * 1e-3
+        g_c_d = 2.0 * self.gc_mS_per_cm2 * 1e-3
 
         return area_s, area_d, g_c_s, g_c_d
 
     def _opsin_derivatives(self, C, O, phi):  # noqa: E741
         """RhO3c 3-state Markov derivatives (Nikolic et al. 2009)"""
         D = 1.0 - C - O
+        # phi**p has an infinite slope at 0, which a dark interval would turn
+        # into a NaN gradient; the value at 0 is 0 either way
+        lit = phi > 0.0
+        phi = jnp.where(lit, phi, 1.0)
         Hp = phi**self.opsin_p / (phi**self.opsin_p + self.opsin_phi_m**self.opsin_p)
         Hq = phi**self.opsin_q / (phi**self.opsin_q + self.opsin_phi_m**self.opsin_q)
+        Hp, Hq = jnp.where(lit, Hp, 0.0), jnp.where(lit, Hq, 0.0)
         Ga = self.opsin_k_a * Hp
         Gr = self.opsin_Gr0 + self.opsin_k_r * Hq
         dC = Gr * D - Ga * C
@@ -465,8 +506,8 @@ class BoothRinzelKiehn(eqx.Module):
     def _opsin_current(self, O, V):  # noqa: E741
         """Opsin photocurrent in nA, matching NEURON RhO3c.mod exactly.
 
-        Uses g0 in pS, same formula and units as the .mod file:
-            i = g0 * fphi * fv * (v - E) * 1e-6   [nA]
+        Uses g0_pS in pS, same formula and units as the .mod file:
+            i = g0_pS * fphi * fv * (v - E) * 1e-6   [nA]
         """
         fphi = O
         fv = (
@@ -474,7 +515,7 @@ class BoothRinzelKiehn(eqx.Module):
             * (1 - jnp.exp(-(V - self.opsin_E_rev) / self.opsin_v0))
             / (V - self.opsin_E_rev)
         )
-        return self.opsin_g0 * fphi * fv * (V - self.opsin_E_rev) * 1e-6  # nA
+        return self.opsin_g0_pS * fphi * fv * (V - self.opsin_E_rev) * 1e-6  # nA
 
     def _calculate_membrane_currents(self, t, y, args=None):
         """Calculate per-compartment transmembrane currents in microamperes.
@@ -548,42 +589,38 @@ class BoothRinzelKiehn(eqx.Module):
 
         return I_mem_soma_uA, I_mem_dend_uA
 
-    def __call__(self, t, y: Array, args) -> Array:
-        """Vector field for the Booth-Rinzel-Kiehn model
+    @property
+    def input_modes(self) -> tuple[str, ...]:
+        if isinstance(self.input_mode, str):
+            return (self.input_mode,)
+        return tuple(self.input_mode)
 
-        State vector: [Vs, Vd, h, n, mnS, hnS, mnD, hnD, ml, CaS, CaD, ...opsin_states]
+    @staticmethod
+    def _soma_series(t, t_array, I_stim_array):
+        column = I_stim_array if I_stim_array.ndim == 1 else I_stim_array[:, 0]
+        return jnp.interp(t, t_array, column)
 
-        When input_mode='irradiance', the state vector is extended with opsin
-        Markov states (2 extra for RhO3c: C, O).
+    def _opsin_initial(self) -> Array:
+        if self.opsin == "ChR2H134R":
+            return jnp.array(CHR2_INITIAL)
+        return jnp.array([1.0, 0.0])  # RhO3c: C=1, O=0
 
-        Args:
-            t: time
-            y: state vector (11 neural + n_opsin_states)
-            args: (I_stim_array, t_array) for array stimulus
-        """
+    def _opsin(self, states, Vs, irradiance, area_s):
+        if self.opsin == "ChR2H134R":
+            P = dict(self.chr2_params)
+            chr2 = states[:4]
+            return (
+                -chr2_current(chr2, Vs, self.chr2_gmax, P),
+                chr2_derivatives(chr2, Vs, irradiance, P, self.opsin_celsius),
+            )
+        phi = irradiance / self.opsin_E_photon
+        C, O = states[0], states[1]  # noqa: E741
+        i_opsin = self._opsin_current(O, Vs)
+        dC, dO = self._opsin_derivatives(C, O, phi)
+        return -i_opsin * 1e-6 / area_s, jnp.array([dC, dO])  # nA -> mA/cm2
 
-        area_s, area_d, g_c_s, g_c_d = self._geometry()
-
-        # Split neural and opsin states
-        y_neural = y[:11]
-        Vs, Vd, h, n, mnS, hnS, mnD, hnD, ml, CaS, CaD = y_neural
-
-        I_stim_array, t_array = args
-
-        if self.input_mode == "irradiance":
-            # I_stim_array is irradiance in mW/mm²
-            Irr = jnp.interp(t, t_array, I_stim_array.ravel())
-            phi = Irr / self.opsin_E_photon
-
-            # Unpack RhO3c opsin states from extended state vector
-            C = y[11]
-            O = y[12]  # noqa: E741
-
-            i_opsin_nA = self._opsin_current(O, Vs)
-            Iapp_density_soma = -i_opsin_nA * 1e-6 / area_s  # nA → mA/cm²
-            Iapp_density_dend = 0.0
-
-        elif self.input_mode == "current_density":
+    def _applied(self, mode, t, t_array, I_stim_array, Vs, Vd, area_s, area_d):
+        if mode == "current_density":
             # direct current density in mA/cm2
             if I_stim_array.ndim == 1:
                 Iapp_density_soma = jnp.interp(t, t_array, I_stim_array)
@@ -592,7 +629,7 @@ class BoothRinzelKiehn(eqx.Module):
                 Iapp_density_soma = jnp.interp(t, t_array, I_stim_array[:, 0])
                 Iapp_density_dend = jnp.interp(t, t_array, I_stim_array[:, 1])
 
-        elif self.input_mode == "conductance":
+        elif mode == "conductance":
             # synaptic conductance in uS (positive = excitatory, negative = inhibitory)
             if I_stim_array.ndim == 1:
                 g_input = jnp.interp(t, t_array, I_stim_array)
@@ -600,9 +637,9 @@ class BoothRinzelKiehn(eqx.Module):
                 g_exc_soma = jnp.maximum(0.0, g_input)
                 g_inh_soma = jnp.maximum(0.0, -g_input)
 
-                I_exc_nA = g_exc_soma * (Vs - self.E_syn_exc) / 1000.0
-                I_inh_nA = g_inh_soma * (Vs - self.E_syn_inh) / 1000.0
-                Iapp_density_soma = -(I_exc_nA + I_inh_nA) * 1e-6 / area_s
+                I_exc = g_exc_soma * (Vs - self.E_syn_exc) / 1000.0
+                I_inh = g_inh_soma * (Vs - self.E_syn_inh) / 1000.0
+                Iapp_density_soma = -(I_exc + I_inh) * 1e-6 / area_s
                 Iapp_density_dend = 0.0
             else:
                 g_soma = jnp.interp(t, t_array, I_stim_array[:, 0])
@@ -613,30 +650,52 @@ class BoothRinzelKiehn(eqx.Module):
                 g_exc_dend = jnp.maximum(0.0, g_dend)
                 g_inh_dend = jnp.maximum(0.0, -g_dend)
 
-                I_exc_soma_nA = g_exc_soma * (Vs - self.E_syn_exc) / 1000.0
-                I_inh_soma_nA = g_inh_soma * (Vs - self.E_syn_inh) / 1000.0
-                I_exc_dend_nA = g_exc_dend * (Vd - self.E_syn_exc) / 1000.0
-                I_inh_dend_nA = g_inh_dend * (Vd - self.E_syn_inh) / 1000.0
+                I_exc_soma = g_exc_soma * (Vs - self.E_syn_exc) / 1000.0
+                I_inh_soma = g_inh_soma * (Vs - self.E_syn_inh) / 1000.0
+                I_exc_dend = g_exc_dend * (Vd - self.E_syn_exc) / 1000.0
+                I_inh_dend = g_inh_dend * (Vd - self.E_syn_inh) / 1000.0
 
-                Iapp_density_soma = -(I_exc_soma_nA + I_inh_soma_nA) * 1e-6 / area_s
-                Iapp_density_dend = -(I_exc_dend_nA + I_inh_dend_nA) * 1e-6 / area_d
+                Iapp_density_soma = -(I_exc_soma + I_inh_soma) * 1e-6 / area_s
+                Iapp_density_dend = -(I_exc_dend + I_inh_dend) * 1e-6 / area_d
 
-        elif self.input_mode == "current":
+        elif mode == "current":
             # direct current in nA
             if I_stim_array.ndim == 1:
-                I_nA = jnp.interp(t, t_array, I_stim_array)
-                Iapp_density_soma = I_nA * 1e-6 / area_s
+                I_app = jnp.interp(t, t_array, I_stim_array)
+                Iapp_density_soma = I_app * 1e-6 / area_s
                 Iapp_density_dend = 0.0
             else:
-                I_soma_nA = jnp.interp(t, t_array, I_stim_array[:, 0])
-                I_dend_nA = jnp.interp(t, t_array, I_stim_array[:, 1])
-                Iapp_density_soma = I_soma_nA * 1e-6 / area_s
-                Iapp_density_dend = I_dend_nA * 1e-6 / area_d
+                I_soma = jnp.interp(t, t_array, I_stim_array[:, 0])
+                I_dend = jnp.interp(t, t_array, I_stim_array[:, 1])
+                Iapp_density_soma = I_soma * 1e-6 / area_s
+                Iapp_density_dend = I_dend * 1e-6 / area_d
         else:
-            raise ValueError(f"Unknown input_mode: {self.input_mode}")
+            raise ValueError(f"Unknown input_mode: {mode}")
+        return Iapp_density_soma, Iapp_density_dend
 
-        Isoma = Iapp_density_soma
-        Idend = Iapp_density_dend
+    def __call__(self, t, y: Array, args) -> Array:
+        area_s, area_d, g_c_s, g_c_d = self._geometry()
+
+        # split neural and opsin states
+        y_neural = y[:11]
+        Vs, Vd, h, n, mnS, hnS, mnD, hnD, ml, CaS, CaD = y_neural
+
+        stimuli, t_array = args
+        if isinstance(self.input_mode, str):
+            stimuli = {self.input_mode: stimuli}
+
+        Isoma = Idend = d_opsin = None
+        for mode in self.input_modes:
+            if mode == "irradiance":
+                irradiance = self._soma_series(t, t_array, stimuli[mode])
+                soma, d_opsin = self._opsin(y[11:], Vs, irradiance, area_s)
+                dend = 0.0
+            else:
+                soma, dend = self._applied(
+                    mode, t, t_array, stimuli[mode], Vs, Vd, area_s, area_d
+                )
+            Isoma = soma if Isoma is None else Isoma + soma
+            Idend = dend if Idend is None else Idend + dend
 
         Tauh = 30.0 / (jnp.exp((Vs + 50.0) / 15.0) + jnp.exp(-(Vs + 50.0) / 16.0))
         Taun = 7.0 / (jnp.exp((Vs + 40.0) / 40.0) + jnp.exp(-(Vs + 40.0) / 50.0))
@@ -718,9 +777,8 @@ class BoothRinzelKiehn(eqx.Module):
             [dVs, dVd, dh, dn, dmnS, dhnS, dmnD, dhnD, dml, dCaS, dCaD]
         )
 
-        if self.input_mode == "irradiance":
-            dC, dO = self._opsin_derivatives(C, O, phi)
-            return jnp.concatenate([dy_neural, jnp.array([dC, dO])])
+        if d_opsin is not None:
+            return jnp.concatenate([dy_neural, d_opsin])
 
         return dy_neural
 
@@ -729,9 +787,9 @@ class BoothRinzelKiehn(eqx.Module):
         t_dur: float,
         *,
         I_stim_array: Array,
-        y0: Optional[Array] = None,
+        y0: Array | None = None,
         dt: float = 0.025,
-        dt_solver: Optional[float] = None,
+        dt_solver: float | None = None,
         **kwargs,
     ):
         """
@@ -749,7 +807,10 @@ class BoothRinzelKiehn(eqx.Module):
                     Positive values = excitatory (→ E_syn_exc = 0 mV)
                     Negative values = inhibitory (→ E_syn_inh = -75 mV)
             - "current": Direct current injection in nA
-            - "irradiance": Light intensity in mW/mm^2
+            - "irradiance": Light intensity in mW/mm^2, read at the soma
+
+            With several input modes (``input_mode=("current", "irradiance")``)
+            it is a dict of one such array per mode, and the currents add.
 
             Shape can be either:
             - 1D array [n_time_points] for soma-only stimulation
@@ -795,9 +856,10 @@ class BoothRinzelKiehn(eqx.Module):
                 ]
             )
 
-        # Extend y0 with RhO3c opsin initial states for irradiance mode (C=1, O=0)
-        if self.input_mode == "irradiance":
-            y0 = jnp.concatenate([y0, jnp.array([1.0, 0.0])])
+        # the opsin's states follow the neural ones while light is a mode; a
+        # y0 carried over from a previous run holds them already
+        if "irradiance" in self.input_modes and y0.shape[-1] == 11:
+            y0 = jnp.concatenate([y0, self._opsin_initial()])
 
         term = diffrax.ODETerm(self)
 
@@ -816,8 +878,6 @@ class BoothRinzelKiehn(eqx.Module):
 
         scaled_max_steps = int(self.max_steps * (t_dur / 1000.0))
         scaled_max_steps = max(scaled_max_steps, 10000)
-
-        kwargs.pop("unroll", None)
 
         solution = diffrax.diffeqsolve(
             term,

@@ -1,33 +1,73 @@
 from __future__ import annotations
 
+import contextlib
 import pickle
 import signal
 import time
 import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Callable, Optional, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
-from mpi4py import MPI
-from mpi4py.MPI import Intracomm
 
 from livn.env import Env
 from livn.io import IO
+from livn.parallel import Layout
 from livn.types import Env as EnvProtocol
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
+    from mpi4py.MPI import Intracomm
+
+    from livn.run import Run
     from livn.stimulus import Stimulus
-    from livn.types import Array, Float, Int, Model
+    from livn.types import Array, Float, Model
 
-world_comm = MPI.COMM_WORLD
-size = world_comm.size
-rank = world_comm.rank
-# NEURON subworlds start from 0 so make controller remainder rank
-controller_rank = size - 1
 
-is_controller = rank == controller_rank
-is_worker = not is_controller
-n_workers = size - 1
+def _reconstructible(system) -> None:
+    from collections.abc import Mapping
+
+    if isinstance(system, (str, int, Mapping)):
+        return
+    raise ValueError(
+        f"a {type(system).__name__} cannot be rebuilt on a worker; pass a graph "
+        "directory, a spec file, a cell count, or a described spec "
+        "({'cls': ..., 'kwargs': ...})"
+    )
+
+
+@dataclass(frozen=True)
+class _Job:
+    comm: Intracomm
+    rank: int
+    size: int
+
+    @property
+    def controller_rank(self) -> int:
+        return self.size - 1
+
+    @property
+    def is_controller(self) -> bool:
+        return self.rank == self.controller_rank
+
+    @property
+    def is_worker(self) -> bool:
+        return not self.is_controller
+
+    @property
+    def n_workers(self) -> int:
+        return self.size - 1
+
+
+def _job() -> _Job:
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    return _Job(comm=comm, rank=comm.rank, size=comm.size)
+
+
 start_time = time.time()
 
 _state: dict = {}
@@ -63,12 +103,18 @@ class DistributedEnv(EnvProtocol):
     def __init__(
         self,
         system: str,
-        model: Optional[Model] = None,
-        io: Optional[IO] = None,
+        model: Model | None = None,
+        io: IO | None = None,
         seed: int | None = 123,
-        comm: Optional[MPI.Intracomm] = None,
-        subworld_size: int | None = None,
+        comm: MPI.Intracomm | None = None,
+        *,
+        layout: Layout | None = None,
+        **kwargs,
     ):
+        if kwargs:
+            raise TypeError(
+                f"unexpected keyword argument(s): {', '.join(sorted(kwargs))}"
+            )
         self.controller: MPIController | None = None
         self._result_buffer: dict[int, object] = {}
         self._last_probe_time: float = 0.0
@@ -83,11 +129,7 @@ class DistributedEnv(EnvProtocol):
         self._task_decoding: dict[int, object] = {}
         self._next_pipeline_id: int = 0
 
-        if not isinstance(system, str):
-            raise ValueError(
-                "System must be a directory path to allow re-initialization on workers"
-            )
-
+        _reconstructible(system)
         self._system_uri = system
         self._model_arg = model
         self._io_arg = io
@@ -98,7 +140,21 @@ class DistributedEnv(EnvProtocol):
 
         self.seed = seed
         self.comm = comm
-        self.subworld_size = subworld_size
+        self.layout = layout if layout is not None else Layout()
+        self._select: tuple | None = None
+
+    def selection(self, select, method: str = "first", bounds=None) -> DistributedEnv:
+        if self.controller is not None:
+            raise RuntimeError("selection() must be called before init()")
+        self._select = (select, method, bounds)
+        return self
+
+    @property
+    def selection_name(self) -> str | None:
+        if self._select is None:
+            return None
+        select = self._select[0]
+        return select if isinstance(select, str) else None
 
     def __getstate__(self):
         d = self.__dict__.copy()
@@ -110,7 +166,7 @@ class DistributedEnv(EnvProtocol):
         return d
 
     @property
-    def system(self) -> "_ControllerSystem":
+    def system(self) -> _ControllerSystem:
         if self._local_system is None:
             self._local_system = _ControllerSystem(self._system_uri)
         return self._local_system
@@ -134,7 +190,7 @@ class DistributedEnv(EnvProtocol):
         return self._local_io
 
     def is_root(self):
-        return is_controller
+        return _job().is_controller
 
     def init(self):
         args = (self,)
@@ -142,7 +198,7 @@ class DistributedEnv(EnvProtocol):
         _mpi_run(
             controller_fn=_controller_init,
             worker_fn=_worker_init,
-            nprocs_per_worker=self.subworld_size,
+            nprocs_per_worker=self.layout.ranks_per_env,
             args=args,
             auto_exit=False,
         )
@@ -159,16 +215,10 @@ class DistributedEnv(EnvProtocol):
                 time.sleep(0.2)
             self.controller.exit()
 
-    def _broadcast_to_workers(self, method_name: str, args: tuple) -> None:
+    def _broadcast_call(self, fn, args_list: list) -> None:
         if self.controller is None:
             return
-        n_workers = self.controller.comm.size - 1
-        expected = set(
-            self.controller.submit_multiple(
-                _env_config_call,
-                args_list=[(method_name, a) for a in [args] * n_workers],
-            )
-        )
+        expected = set(self.controller.submit_multiple(fn, args_list=args_list))
 
         while expected:
             _task_id, response = self.controller.get_next_result()
@@ -176,6 +226,59 @@ class DistributedEnv(EnvProtocol):
                 expected.remove(_task_id)
             else:
                 self._result_buffer[_task_id] = response
+
+    def _broadcast_to_workers(
+        self, method_name: str, args: tuple, kwargs: dict | None = None
+    ) -> None:
+        if self.controller is None:
+            return
+        n_workers = self.controller.comm.size - 1
+        self._broadcast_call(
+            _env_config_call, [(method_name, args, kwargs)] * n_workers
+        )
+
+    def restructure(self, system) -> Self:
+        _reconstructible(system)
+        self._system_uri = system
+        self._local_system = None
+        if self.controller is None:
+            return self
+        n_workers = self.controller.comm.size - 1
+        self._broadcast_call(
+            _env_rebuild,
+            [(system, self._model_arg, self._io_arg, self.seed, self._select)]
+            * n_workers,
+        )
+        return self
+
+    def _query_workers(self, attribute: str) -> list:
+        if self.controller is None:
+            return []
+        n_workers = self.controller.comm.size - 1
+        expected = set(
+            self.controller.submit_multiple(
+                _env_query, args_list=[(attribute,)] * n_workers
+            )
+        )
+
+        answers = []
+        while expected:
+            task_id, response = self.controller.get_next_result()
+            if task_id in expected:
+                expected.remove(task_id)
+                answers.extend(self._unwrap_response(task_id, response))
+            else:
+                self._result_buffer[task_id] = response
+        return answers
+
+    @property
+    def weight_names(self) -> list[str]:
+        names: list[str] = []
+        for answer in self._query_workers("weight_names"):
+            for name in answer or []:
+                if name not in names:
+                    names.append(name)
+        return names
 
     def clear_recordings(self) -> Self:
         self._broadcast_to_workers("clear_recordings", ())
@@ -201,20 +304,13 @@ class DistributedEnv(EnvProtocol):
         self._broadcast_to_workers("disable_plasticity", ())
         return self
 
-    def record_spikes(self, population: str | list | tuple | None = None) -> Self:
-        self._broadcast_to_workers("record_spikes", (population,))
-        return self
-
-    def record_voltage(
-        self, population: str | list | tuple | None = None, dt: float = 0.1
+    def record(
+        self,
+        what: str,
+        population: str | list | tuple | None = None,
+        **kwargs,
     ) -> Self:
-        self._broadcast_to_workers("record_voltage", (population, dt))
-        return self
-
-    def record_membrane_current(
-        self, population: str | list | tuple | None = None, dt: float = 0.1
-    ) -> Self:
-        self._broadcast_to_workers("record_membrane_current", (population, dt))
+        self._broadcast_to_workers("record", (what, population), kwargs)
         return self
 
     def cell_stimulus(
@@ -227,8 +323,8 @@ class DistributedEnv(EnvProtocol):
 
     def channel_recording(
         self,
-        ii: Float[Array, "i"],
-        *recordings: Float[Array, "_"],
+        ii: Float[Array, " i"],
+        *recordings: Float[Array, " _"],
     ) -> tuple[dict[int, Array], ...]:
         raise NotImplementedError(
             "Please implement the channel recording as part of the decoding in __call__"
@@ -237,31 +333,22 @@ class DistributedEnv(EnvProtocol):
     def run(
         self,
         duration,
-        stimulus: Optional["Stimulus"] = None,
+        stimulus: Stimulus | None = None,
         dt: float = 0.025,
         **kwargs,
-    ) -> tuple[
-        Int[Array, "n_spiking_neuron_ids"] | None,
-        Float[Array, "n_spiking_neuron_times"] | None,
-        Int[Array, "n_voltage_neuron_ids"] | None,
-        Float[Array, "neuron_ids voltages"] | None,
-        Int[Array, "n_membrane_current_neuron_ids"] | None,
-        Float[Array, "neuron_ids membrane_currents"] | None,
-    ]:
+    ) -> Run:
         raise NotImplementedError("Please use __call__ instead")
 
     def __call__(self, decoding, inputs=None, encoding=None, **kwargs):
         if self.controller is None:
-            return
+            return None
 
         if inputs is None:
             inputs = [None]
         elif not isinstance(inputs, list):
             inputs = [inputs]
 
-        task_ids = []
-        for i in inputs:
-            task_ids.append(self.submit_call(decoding, i, encoding, **kwargs))
+        task_ids = [self.submit_call(decoding, i, encoding, **kwargs) for i in inputs]
 
         recordings = []
         for tid in task_ids:
@@ -378,19 +465,48 @@ class DistributedEnv(EnvProtocol):
         return unwrapped[0] if len(unwrapped) == 1 else unwrapped
 
     def potential_recording(
-        self, membrane_currents: Float[Array, "timestep n_neurons"] | None
-    ) -> Float[Array, "timestep n_channels"]:
+        self, recording=None, conditions=None, key=None
+    ) -> Float[Array, "n_channels timestep"]:
         if _state["env"] is None:
-            return
-        _state["env"].potential_recording(membrane_currents)
+            return None
+        return _state["env"].potential_recording(recording, conditions, key=key)
 
-    def clear(self) -> Self:
-        self._broadcast_to_workers("clear", ())
+    def clear(self, reseed: bool = True) -> Self:
+        self._broadcast_to_workers("clear", (reseed,))
+        return self
+
+    def reseed_noise(self, stream: int | None = None) -> Self:
+        self._broadcast_to_workers("reseed_noise", (stream,))
         return self
 
     def set_params(self, params) -> Self:
         self._broadcast_to_workers("set_params", (params,))
         return self
+
+    @property
+    def cells(self) -> _RemoteCells:
+        return _RemoteCells(self)
+
+
+class _RemoteCells:
+    def __init__(self, env: DistributedEnv):
+        self._env = env
+
+    def set_params(self, params: dict) -> DistributedEnv:
+        self._env._broadcast_to_workers("cells.set_params", (params,))
+        return self._env
+
+    def __getattr__(self, name):
+        raise NotImplementedError(
+            f"the cells live on the workers; {name!r} is not available on the "
+            "controller, only cells.set_params()"
+        )
+
+    def __getitem__(self, key):
+        raise NotImplementedError(
+            "the cells live on the workers; only cells.set_params() is "
+            "available on the controller"
+        )
 
 
 class MessageTag(IntEnum):
@@ -432,6 +548,8 @@ class MPIController:
         self._task_worker: dict[int, int] = {}
 
     def process(self, limit: int = 1000, block: bool = False) -> list[int]:
+        from mpi4py import MPI
+
         if not self.workers_available:
             return []
 
@@ -520,7 +638,7 @@ class MPIController:
 
         self.process()
         ids: list[int] = []
-        for a, kw in zip(args_list, kwargs_list):
+        for a, kw in zip(args_list, kwargs_list, strict=False):
             tid = self._next_id
             self._next_id += 1
             self._assert_unused(tid)
@@ -549,6 +667,8 @@ class MPIController:
         return out
 
     def exit(self) -> None:
+        from mpi4py import MPI
+
         if not self.workers_available:
             return
         while self.get_next_result() is not None:
@@ -603,6 +723,8 @@ class MPIController:
         self._cost[worker] += est
 
     def _flush_pending(self) -> list[int]:
+        from mpi4py import MPI
+
         sent: list[int] = []
         reqs: list[MPI.Request] = []
         while self._queued_ids and self._idle:
@@ -657,6 +779,8 @@ class MPICollectiveBroker:
         self.total_time[gr] = 0.0
 
     def serve(self) -> None:
+        from mpi4py import MPI
+
         my_rank = self.merged_comm.Get_rank()
 
         while True:
@@ -668,7 +792,7 @@ class MPICollectiveBroker:
             if tag == MessageTag.EXIT:
                 self._scatter_to_group(_Halt, (), {}, 0, 0)
                 break
-            elif tag == MessageTag.TASK:
+            if tag == MessageTag.TASK:
                 fn, args, kwargs, est, task_id = payload
             else:
                 raise RuntimeError(f"Broker {self.worker_id}: unexpected tag {tag}")
@@ -705,6 +829,8 @@ class MPICollectiveBroker:
             self.comm.Isend([done_buf, MPI.BYTE], dest=0, tag=MessageTag.DONE).Wait()
 
     def _recv_from_controller(self) -> tuple[int, Any]:
+        from mpi4py import MPI
+
         status = MPI.Status()
         self.comm.Probe(source=0, tag=MPI.ANY_TAG, status=status)
         tag = status.Get_tag()
@@ -785,14 +911,28 @@ def _mpi_run(
     time_limit: int | None = None,
     auto_exit: bool = True,
 ) -> Any:
-    assert nprocs_per_worker > 0
+    from mpi4py import MPI
 
+    if nprocs_per_worker is None or int(nprocs_per_worker) < 1:
+        raise ValueError(
+            f"nprocs_per_worker is a rank count, so it must be >= 1, "
+            f"not {nprocs_per_worker!r}"
+        )
+
+    from livn.parallel import partition
+
+    partition(int(nprocs_per_worker))
+
+    job = _job()
+    world_comm = job.comm
     if world_comm.size <= 1:
         worker_group = world_comm
     else:
-        worker_group = world_comm.Split(2 if is_controller else 1, key=world_comm.rank)
+        worker_group = world_comm.Split(
+            2 if job.is_controller else 1, key=world_comm.rank
+        )
 
-    if is_controller:
+    if job.is_controller:
         ctrl_comm = world_comm.Split(1, key=0)
         ctl = MPIController(ctrl_comm, time_limit=time_limit)
         signal.signal(signal.SIGINT, lambda *_: ctl.abort())
@@ -813,7 +953,7 @@ def _mpi_run(
 
     ctrl_comm = world_comm.Split(
         1 if am_broker else 2,
-        key=0 if is_controller else 1,
+        key=0 if job.is_controller else 1,
     )
 
     first = (worker_id - 1) * nprocs_per_worker
@@ -822,9 +962,9 @@ def _mpi_run(
     local_comm = worker_group.Split(color, key=worker_group.rank)
     sub_comm = local_comm.Dup()
     merged_comm = sub_comm.Dup()
+    local_comm.Free()
 
     if am_broker:
-        local_comm.Free()
         broker = MPICollectiveBroker(
             worker_id,
             ctrl_comm,
@@ -841,7 +981,7 @@ def _mpi_run(
 
         broker.serve()
     else:
-        worker = MPICollectiveWorker(local_comm, merged_comm, worker_id, n_groups)
+        worker = MPICollectiveWorker(sub_comm, merged_comm, worker_id, n_groups)
 
         if worker_fn is not None:
             merged_comm.bcast(args, root=0)
@@ -856,9 +996,12 @@ class _ControllerSystem:
     _UNCACHED = frozenset({"neuron_coordinates", "gids"})
 
     def __init__(self, uri: str):
-        from livn.system import System
+        from mpi4py import MPI
 
-        object.__setattr__(self, "_inner", System(uri, comm=MPI.COMM_SELF))
+        from livn.system import resolve
+
+        #  a graph directory, a spec file, or a cell count
+        object.__setattr__(self, "_inner", resolve(uri, comm=MPI.COMM_SELF))
 
     def __getattr__(self, name):
         if name == "_inner":
@@ -892,16 +1035,61 @@ def _envcall(decoding, inputs, encoding, kwargs):
     return _state["env"](decoding, inputs, encoding, **kwargs)
 
 
-def _env_config_call(method_name: str, args: tuple):
+def _env_rebuild(system, model, io, seed, select):
+    """Replace this worker's Env with one built on `system`."""
+    import gc
+
+    old = _state.get("env")
+    if old is not None:
+        _state["env"] = None
+        with contextlib.suppress(Exception):
+            old.close()
+        del old
+        gc.collect()
+
+    env = Env(system, model, io, seed, comm=_state.get("worker_comm"))
+    if select is not None:
+        chosen, method, bounds = select
+        env.selection(chosen, method=method, bounds=bounds)
+    env.init()
+    _state["env"] = env
+
+
+def _env_config_call(method_name: str, args: tuple, kwargs: dict | None = None):
+    env = _state.get("env")
+    if env is None:
+        return
+
+    # a dotted name reaches through the env, e.g. "cells.set_params"
+    target = env
+    for attribute in method_name.split("."):
+        target = getattr(target, attribute)
+
+    result = target(*args, **(kwargs or {}))
+    # a functional backend's setters return the env to continue with rather
+    # than mutating this one, so keep it
+    if result is not None and type(result) is type(env):
+        _state["env"] = result
+
+
+def _env_query(attribute: str):
     env = _state.get("env")
     if env is None:
         return None
-    getattr(env, method_name)(*args)
+
+    value = env
+    for part in attribute.split("."):
+        value = getattr(value, part)
+    return value
 
 
-def _worker_init(worker, distributed_env: "DistributedEnv"):
+def _worker_init(worker, distributed_env: DistributedEnv):
+    from mpi4py import MPI
+
     if distributed_env._system_uri is not None:
         worker_comm = getattr(worker, "merged_comm", worker.comm)
+        # kept so `restructure` can build the replacement on the same ranks
+        _state["worker_comm"] = worker_comm
 
         env = Env(
             distributed_env._system_uri,
@@ -909,26 +1097,19 @@ def _worker_init(worker, distributed_env: "DistributedEnv"):
             distributed_env._io_arg,
             distributed_env.seed,
             comm=worker_comm,
-            subworld_size=distributed_env.subworld_size,
         )
+        if distributed_env._select is not None:
+            select, method, bounds = distributed_env._select
+            env.selection(select, method=method, bounds=bounds)
         env.init()
         _state["env"] = env
 
     MPI.COMM_WORLD.Barrier()
 
 
-def _controller_init(controller: MPIController, distributed_env: "DistributedEnv"):
-    if distributed_env._system_uri is not None:
-        # throw-away env to participate in NEURON's collective h.pc.subworlds
-        Env(
-            distributed_env._system_uri,
-            distributed_env._model_arg,
-            distributed_env._io_arg,
-            distributed_env.seed,
-            subworld_size=distributed_env.subworld_size,
-        )
-        _state["env"] = None
+def _controller_init(controller: MPIController, distributed_env: DistributedEnv):
+    _state["env"] = None
 
-    MPI.COMM_WORLD.Barrier()
+    _job().comm.Barrier()
 
     distributed_env.controller = controller

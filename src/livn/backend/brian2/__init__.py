@@ -1,38 +1,149 @@
 import gc
+import warnings
 from typing import TYPE_CHECKING, Optional, Union
 
 import brian2 as b2
 import numpy as np
 from numpy.random import RandomState
 
+from livn.cells import CellRegistry
+from livn.run import Run
 from livn.stimulus import Stimulus
+from livn.types import Capability, Cell, SynapticParam
 from livn.types import Env as EnvProtocol
-from livn.types import SynapticParam
-from livn.utils import P
+from livn.utils import NOISE_STREAM_STRIDE, P
 
 if TYPE_CHECKING:
     from mpi4py import MPI
 
     from livn.io import IO
-    from livn.system import System
-    from livn.types import Model
+    from livn.types import Model, System
+
+
+def _population_parameters(group) -> list[str]:
+    from brian2.equations.equations import PARAMETER
+
+    _INTERNAL_PARAMETERS = frozenset({"lastspike", "not_refractory"})
+
+    return sorted(
+        name
+        for name, equation in group.equations.items()
+        if equation.type == PARAMETER and name not in _INTERNAL_PARAMETERS
+    )
+
+
+DEFAULT_UNITS = (b2.ms, b2.mV, b2.um, b2.nA, b2.usiemens, b2.Mohm)
+
+
+def _param_unit(group, name: str, overrides: dict):
+    if name in overrides:
+        return overrides[name], 1
+    dim = group.variables[name].dim
+    for unit in DEFAULT_UNITS:
+        for power in (1, -1, 2, -2):
+            if dim == unit.dim**power:
+                return unit, power
+    return None
+
+
+STIMULUS_TERMS = {
+    "extracellular": ("stim_v", b2.mV),
+    "current": ("stim_i", b2.nA),
+}
+
+
+def stimulus_namespace(stimulus, n_gids: int, duration: float) -> dict:
+    driven, unit = STIMULUS_TERMS[stimulus.input_mode]
+    namespace = {driven: b2.TimedArray(stimulus.array * unit, dt=stimulus.dt * b2.ms)}
+    for name, other in STIMULUS_TERMS.values():
+        if name != driven:
+            # one row held past its end, so it costs nothing to carry
+            namespace[name] = b2.TimedArray(
+                np.zeros((1, n_gids)) * other,
+                dt=max(duration, 1.0) * b2.ms,
+            )
+    return namespace
+
+
+class CellHandle(Cell):
+    """Per-cell parameter handle over one row of a brian2 ``NeuronGroup``.
+
+    Parameters are the group's parameter-typed state variables, read and
+    written in livn's default units (ms, mV, nA, ...) rather than brian2's SI,
+    so the same key means the same number on every backend::
+
+        env.cells[3].set_params({"E_K": -77.0})  # mV
+
+    A model whose parameters keep other units (GLIF: nS, pA) lists them in a
+    ``brian2_param_units`` dict of ``name -> brian2 unit``.
+    """
+
+    def __init__(self, env: "Env", population: str, gid: int, index: int):
+        super().__init__(env, population, gid)
+        self._index = int(index)
+
+    @property
+    def index(self) -> int:
+        """Row of the cell within its ``NeuronGroup``"""
+        return self._index
+
+    @property
+    def group(self):
+        """The ``NeuronGroup`` holding the cell"""
+        return self._env._populations[self._population]
+
+    def _units(self, name: str):
+        overrides = getattr(self._env.model, "brian2_param_units", None) or {}
+        return _param_unit(self.group, name, overrides)
+
+    def get_params(self) -> dict[str, float]:
+        group = self.group
+        params = {}
+        for name in _population_parameters(group):
+            value = float(group.state(name, use_units=False)[self._index])
+            unit = self._units(name)
+            if unit is not None:
+                value /= float(unit[0]) ** unit[1]
+            params[name] = value
+        return params
+
+    def set_params(self, params: dict[str, float]) -> "Env":
+        group = self.group
+        known = set(_population_parameters(group))
+        for name, value in params.items():
+            if name not in known:
+                raise self.unknown_param(name, known)
+            value = float(value)
+            unit = self._units(name)
+            if unit is not None:
+                value *= float(unit[0]) ** unit[1]
+            group.state(name, use_units=False)[self._index] = value
+
+        return self._env
 
 
 class Env(EnvProtocol):
+    capabilities = frozenset(
+        {
+            Capability.SIMULATION,
+            Capability.PER_GID_VOLTAGE,
+            Capability.NOISE,
+            Capability.PLASTICITY,
+            Capability.EXTRACELLULAR_STIMULUS,
+        }
+    )
+
     def __init__(
         self,
-        system: Union["System", str],
+        system: Union["System", str, int],
         model: Union["Model", None] = None,
         io: Union["IO"] = None,
         seed: int | None = 123,
         comm: Optional["MPI.Intracomm"] = None,
-        subworld_size: int | None = None,
     ):
-        if isinstance(system, str):
-            from livn.system import System
+        from livn.system import resolve
 
-            system = System(system, comm=comm)
-        self.system = system
+        self.system = resolve(system, comm=comm)
         if model is None:
             model = self.system.default_model()
         self.model = model
@@ -41,16 +152,21 @@ class Env(EnvProtocol):
         self.io = io
 
         self.comm = comm
-        self.subworld_size = subworld_size
 
-        self.encoding = None
-        self.decoding = None
+        self._select_spec = None
+        self._select_method = "first"
+        self._select_bounds = None
+        self._selection: dict[str, object] | None = None
+        self._selected_gids: set[int] | None = None
 
+        self.seed = seed
         self.prng = RandomState(seed)
+        self._noise_stream = 0
         if seed is not None:
             b2.seed(seed)
 
         self._populations = {}
+        self.cells = CellRegistry(self)
         self._synapses = {}
         self._spike_monitors = {}
         self._voltage_monitors = {}
@@ -59,6 +175,7 @@ class Env(EnvProtocol):
         self._membrane_monitors_dt = {}
         self._noise_ops = set()
         self._network = b2.Network()
+        self._initial_state: dict = {}
         self._weight_monitors = {}
         self._plasticity_enabled = False
 
@@ -82,7 +199,37 @@ class Env(EnvProtocol):
 
     @property
     def population_ranges(self):
-        return self.system.cells_meta_data.population_ranges
+        return self.system.population_ranges
+
+    def selection(self, select, method: str = "first", bounds=None) -> "Env":
+        if self._populations:
+            raise RuntimeError("selection() must be called before init()")
+
+        self._select_spec = select
+        self._select_method = method
+        self._select_bounds = bounds
+        self._resolve_selection()
+        return self
+
+    @property
+    def selection_name(self) -> str | None:
+        spec = self._select_spec
+        return spec if isinstance(spec, str) else None
+
+    def _resolve_selection(self) -> None:
+        self._selection = self.system.selection(
+            self._select_spec,
+            populations=self.active_populations(),
+            seed=self.seed,
+            method=self._select_method,
+            bounds=self._select_bounds,
+        )
+        if self._selection is None:
+            self._selected_gids = None
+        else:
+            self._selected_gids = {
+                int(g) for gids in self._selection.values() for g in gids
+            }
 
     def init(self):
         import logging
@@ -102,35 +249,96 @@ class Env(EnvProtocol):
 
         return self
 
+    def _remember_initial_state(self) -> None:
+        if self._initial_state:
+            return
+        self._initial_state = {
+            name: {
+                var: np.asarray(getattr(group, var)[:]).copy()
+                for var in group.equations.diff_eq_names
+            }
+            for name, group in self._populations.items()
+        }
+
+    def _restore_initial_state(self) -> None:
+        for name, group in self._populations.items():
+            for var, values in self._initial_state.get(name, {}).items():
+                getattr(group, var)[:] = values
+
     def _load_cells(self):
         ignored = set()
         if hasattr(self.model, "ignored_populations"):
             ignored = set(self.model.ignored_populations())
-        population_ranges = self.system.cells_meta_data.population_ranges
-        for population_name in self.system.cells_meta_data.population_names:
+        population_ranges = self.system.population_ranges
+        self.cells.clear()
+        stimulus_column = {int(g): i for i, g in enumerate(self.system.gids)}
+
+        for population_name in self.system.populations:
             if population_name in ignored:
                 continue
-            n = self.system.cells_meta_data.population_count(population_name)
+            n = self.system.population_count(population_name)
+            if n == 0:
+                continue
             offset = population_ranges[population_name][0]
+            coordinates = self.system.coordinate_array(population_name)
+
+            if coordinates is not None and len(coordinates) == n:
+                gids = np.asarray(coordinates[:, 0], dtype=np.int64)
+            else:
+                gids = np.arange(offset, offset + n, dtype=np.int64)
+
+            if self._selected_gids is not None:
+                keep = np.isin(gids, np.fromiter(self._selected_gids, dtype=np.int64))
+                gids = gids[keep]
+                if coordinates is not None and len(coordinates) == n:
+                    coordinates = coordinates[keep]
+                n = len(gids)
+                if n == 0:
+                    continue
+
+            rows = np.asarray([stimulus_column[int(g)] for g in gids], dtype=np.int64)
 
             population = self.model.brian2_population_group(
                 population_name=population_name,
                 n=n,
                 offset=offset,
-                coordinates=self.system.coordinate_array(population_name),
+                coordinates=coordinates,
                 prng=self.prng,
+                rows=rows,
             )
+
+            if "stim_index" in population.variables:
+                population.stim_index = rows
 
             population.add_attribute("kind")
             population.add_attribute("gid_offset")
             population.gid_offset = offset
+            population.add_attribute("gids")
+            population.gids = gids
             population.kind = "excitatory" if population_name == "EXC" else "inhibitory"
 
             self._network.add(population)
 
             self._populations[population_name] = population
+            self.cells.add(
+                population_name,
+                {
+                    int(gid): CellHandle(self, population_name, int(gid), index)
+                    for index, gid in enumerate(gids)
+                },
+            )
 
         return self
+
+    def _group_index(self, population: str) -> dict[int, int]:
+        """``{gid: position within the brian2 group}`` for one population."""
+        cached = self.__dict__.setdefault("_group_indices", {})
+        index = cached.get(population)
+        if index is None:
+            gids = np.asarray(self._populations[population].gids)
+            index = {int(g): i for i, g in enumerate(gids)}
+            cached[population] = index
+        return index
 
     def _load_connections(self):
         ignored = set()
@@ -142,7 +350,14 @@ class Env(EnvProtocol):
             for pre, synapse in v.items():
                 if pre in ignored:
                     continue
-                population_ranges = self.system.cells_meta_data.population_ranges
+
+                if pre not in self._populations or post not in self._populations:
+                    # a selection can empty a population out entirely
+                    continue
+
+                # gid -> index within the group
+                pre_index = self._group_index(pre)
+                post_index = self._group_index(post)
 
                 # Build connectivity arrays
                 all_i = []
@@ -153,15 +368,35 @@ class Env(EnvProtocol):
                 for post_gid, (pre_gids, projection) in self.system.projection_array(
                     pre, post
                 ):
+                    j = post_index.get(int(post_gid))
+                    if j is None:
+                        continue  # post cell was not selected
+
                     distances = projection
                     if isinstance(projection, dict):
-                        distances = projection["Connections"][0]
+                        from livn.system import projection_attribute
 
-                    all_i.append(pre_gids - population_ranges[pre][0])
-                    j = post_gid - population_ranges[post][0]
-                    all_j.append(np.full_like(pre_gids, j))
-                    all_multipliers.append(np.ones(pre_gids.size))
-                    all_distances.append(distances)
+                        distances = projection_attribute(
+                            projection.get("Connections"), "distance"
+                        )
+
+                    pre_gids = np.asarray(pre_gids)
+                    distances = np.asarray(distances)
+
+                    rows = np.array(
+                        [pre_index.get(int(g), -1) for g in pre_gids], dtype=np.int64
+                    )
+                    reached = rows >= 0
+                    if not reached.any():
+                        continue
+
+                    all_i.append(rows[reached])
+                    all_j.append(np.full(int(reached.sum()), j, dtype=np.int64))
+                    all_multipliers.append(np.ones(int(reached.sum())))
+                    all_distances.append(distances[reached])
+
+                if not all_i:
+                    continue
 
                 all_i = np.concatenate(all_i).astype(np.int32)
                 all_j = np.concatenate(all_j).astype(np.int32)
@@ -186,59 +421,80 @@ class Env(EnvProtocol):
                     self._network.add(S)
                     continue
 
-                # Set mechanism time constants and reversal potentials on post group
                 post_group = self._populations[post]
-                for mech_name, mech_params in mechanisms.items():
-                    mech_lower = mech_name.lower()
-                    if mech_params.get("tau_rise") is not None:
-                        setattr(
-                            post_group,
-                            f"tau_rise_{mech_lower}",
-                            mech_params["tau_rise"],
+                sections = synapse.get("sections") or ["soma"]
+                proportions = synapse.get("proportions") or [1.0] * len(sections)
+
+                for section, proportion in zip(sections, proportions, strict=False):
+                    compartment, sec_name = self._synapse_site(post, section)
+
+                    suffix = "_d" if compartment == "dend" else ""
+                    if f"A_ampa{suffix}" not in post_group.variables:
+                        suffix = ""
+                    for mech_name, mech_params in mechanisms.items():
+                        mech_lower = mech_name.lower()
+                        if mech_params.get("tau_rise") is not None:
+                            setattr(
+                                post_group,
+                                f"tau_rise_{mech_lower}{suffix}",
+                                mech_params["tau_rise"],
+                            )
+                        if mech_params.get("tau_decay") is not None:
+                            setattr(
+                                post_group,
+                                f"tau_decay_{mech_lower}{suffix}",
+                                mech_params["tau_decay"],
+                            )
+                        if mech_params.get("e") is not None:
+                            setattr(
+                                post_group, f"e_{mech_lower}{suffix}", mech_params["e"]
+                            )
+                        # Set NMDA Mg block parameters if present
+                        if mech_name == "NMDA":
+                            for p in ("mg", "Kd", "gamma", "vshift"):
+                                if p in mech_params and mech_params[p] is not None:
+                                    setattr(
+                                        post_group,
+                                        f"{p}_nmda{suffix}",
+                                        mech_params[p],
+                                    )
+
+                    for mech_name, mech_params in mechanisms.items():
+                        if mech_params.get("tau_decay") is None:
+                            continue
+
+                        S = self.model.brian2_mechanism_synapse(
+                            self._populations[pre],
+                            self._populations[post],
+                            mech_name,
+                            mech_params,
+                            synapse["type"],
+                            compartment=compartment,
                         )
-                    if mech_params.get("tau_decay") is not None:
-                        setattr(
-                            post_group,
-                            f"tau_decay_{mech_lower}",
-                            mech_params["tau_decay"],
-                        )
-                    if mech_params.get("e") is not None:
-                        setattr(post_group, f"e_{mech_lower}", mech_params["e"])
-                    # Set NMDA Mg block parameters if present
-                    if mech_name == "NMDA":
-                        for p in ("mg", "Kd", "gamma", "vshift"):
-                            if p in mech_params and mech_params[p] is not None:
-                                setattr(post_group, f"{p}_nmda", mech_params[p])
+                        S.add_attribute("kind")
+                        S.kind = synapse["type"]
 
-                for mech_name, mech_params in mechanisms.items():
-                    if mech_params.get("tau_decay") is None:
-                        continue
+                        S.connect(i=all_i, j=all_j)
+                        S.multiplier[:] = all_multipliers * float(proportion)
+                        S.distance[:] = all_distances
+                        S.w[:] = mech_params.get("weight", 1.0)
 
-                    S = self.model.brian2_mechanism_synapse(
-                        self._populations[pre],
-                        self._populations[post],
-                        mech_name,
-                        mech_params,
-                        synapse["type"],
-                    )
-                    S.add_attribute("kind")
-                    S.kind = synapse["type"]
+                        if hasattr(S, "w_plastic"):
+                            S.w_plastic[:] = 1.0
+                            S.last_int[:] = 0.0
+                            S.w_min[:] = 0.0
+                            S.w_max[:] = 10.0
 
-                    S.connect(i=all_i, j=all_j)
-                    S.multiplier[:] = all_multipliers
-                    S.distance[:] = all_distances
-                    S.w[:] = mech_params.get("weight", 1.0)
-
-                    if hasattr(S, "w_plastic"):
-                        S.w_plastic[:] = 1.0
-                        S.last_int[:] = 0.0
-                        S.w_min[:] = 0.0
-                        S.w_max[:] = 10.0
-
-                    self._synapses[(post, pre, mech_name)] = S
-                    self._network.add(S)
+                        self._synapses[(post, pre, sec_name, mech_name)] = S
+                        self._network.add(S)
 
         return self
+
+    def _synapse_site(self, population: str, section: str) -> tuple[str, str]:
+        site = getattr(self.model, "brian2_synapse_site", None)
+        if site is None:
+            return "soma", section
+        return site(population, section)
 
     def _set_delays(self, velocity=250.0, dt=0.025):
         """Compute delays matching miv-simulator: max(distance/velocity, 2*dt).
@@ -252,36 +508,62 @@ class Env(EnvProtocol):
                 S.delay = 0 * b2.ms
                 continue
             distances = np.array(S.distance)  # in um
-            delays_ms = np.maximum(distances / velocity, 2.0 * dt)
-            S.delay = delays_ms * b2.ms
+            delays = np.maximum(distances / velocity, 2.0 * dt)
+            S.delay = delays * b2.ms
 
         return self
+
+    @property
+    def weight_names(self) -> list[str]:
+        names = []
+        for key in self._synapses:
+            if len(key) != 4:
+                continue
+            post, pre, sec_name, mech = key
+            name = f"{post}_{pre}-{sec_name}-{mech}-weight"
+            if name not in names:
+                names.append(name)
+        return names or list(super().weight_names)
 
     def set_weights(self, weights):
         for k, v in weights.items():
             param = SynapticParam.from_string(k)
-            if param.sec_type is not None and param.sec_type not in (
-                "soma",
-                "dend",
-                "basal",
-                "apical",
-            ):
-                print(f"Warning: brian2 backend does not support sections ({k})")
-
+            if isinstance(param.param_path, str) and param.param_path != "weight":
+                raise NotImplementedError(
+                    f"brian2 backend cannot set the synapse mechanism parameter "
+                    f"{param.param_path!r} ({k})"
+                )
             post = param.population
             pre = param.source
             mech_name = param.syn_name  # e.g., "AMPA", "NMDA", "GABA_A"
+            sec_name = None
+            if param.sec_type is not None:
+                _, sec_name = self._synapse_site(post, param.sec_type)
 
-            if mech_name and (post, pre, mech_name) in self._synapses:
-                self._synapses[(post, pre, mech_name)].w = v
-            elif (post, pre) in self._synapses:
-                # Legacy key without mechanism
+            matched = False
+            for key, S in self._synapses.items():
+                if len(key) != 4:
+                    continue
+                if (key[0], key[1]) != (post, pre):
+                    continue
+                if mech_name is not None and key[3] != mech_name:
+                    continue
+                if sec_name is not None and key[2] != sec_name:
+                    continue
+                S.w = v
+                matched = True
+
+            if not matched and (post, pre) in self._synapses:
+                # legacy projection without per-mechanism synapses
                 self._synapses[(post, pre)].w = v
-            elif mech_name is None:
-                # Apply to all mechanisms for this (post, pre) pair
-                for key, S in self._synapses.items():
-                    if len(key) == 3 and key[0] == post and key[1] == pre:
-                        S.w = v
+                matched = True
+
+            if not matched:
+                warnings.warn(
+                    f"{k} names no synapse in this network, so it was dropped; "
+                    f"`weight_names` lists the keys it accepts",
+                    stacklevel=2,
+                )
 
         return self
 
@@ -299,12 +581,8 @@ class Env(EnvProtocol):
 
         return self
 
-    def record_spikes(self, population: str | list | tuple | None = None):
-        if population is None:
-            population = self.active_populations()
-        if isinstance(population, (list, tuple)):
-            for p in population:
-                self.record_spikes(p)
+    def _record_spikes(self, population: str) -> "Env":
+        if population not in self._populations:
             return self
 
         self._spike_monitors[population] = monitor = b2.SpikeMonitor(
@@ -314,20 +592,27 @@ class Env(EnvProtocol):
 
         return self
 
-    def record_voltage(
-        self, population: str | list | tuple | None = None, dt: float = 0.1
-    ):
-        if population is None:
-            population = self.active_populations()
-        if isinstance(population, (list, tuple)):
-            for p in population:
-                self.record_voltage(p, dt=dt)
+    def _record_voltage(
+        self, population: str, dt: float, gids=None, sections=None
+    ) -> "Env":
+        if population not in self._populations:
             return self
 
+        if sections is not None and "soma" not in {str(s) for s in sections}:
+            raise NotImplementedError(
+                f"a brian2 cell is a single compartment, recorded as 'soma', so "
+                f"{sorted(sections)} names nothing it has"
+            )
+        group = self._populations[population]
+        record = True
+        if gids is not None:
+            index = self._group_index(population)
+            record = sorted(index[int(g)] for g in gids if int(g) in index)
+
         self._voltage_monitors[population] = monitor = b2.StateMonitor(
-            self._populations[population],
+            group,
             "v",
-            record=True,
+            record=record,
             dt=dt * b2.ms,
         )
 
@@ -364,20 +649,34 @@ class Env(EnvProtocol):
         dt: float = 0.025,
         **kwargs,
     ):
-        if kwargs.get("root_only", True):
-            if not P.is_root():
-                raise RuntimeError(
-                    "The brian2 backend does not support MPI parallelization on multiple ranks."
-                )
+        if kwargs.get("root_only", True) and not P.is_root(comm=self.comm):
+            raise RuntimeError(
+                "The brian2 backend does not support MPI parallelization on multiple ranks."
+            )
 
         b2.defaultclock.dt = dt * b2.ms
 
-        if stimulus is not None:
-            if not isinstance(stimulus, Stimulus):
-                stimulus = Stimulus.from_arg(stimulus)
-            stimulus = self.model.prepare_stimulus(stimulus)
+        stimulus = Stimulus.from_arg(stimulus, env=self, duration=duration)
 
-        if stimulus is None or stimulus.array is None:
+        stimuli = {} if stimulus is None else stimulus.groups()
+        if len(stimuli) > 1:
+            raise NotImplementedError(
+                f"the brian2 backend delivers one stimulus mode per run, not "
+                f"{', '.join(map(repr, stimuli))} together."
+            )
+        stimulus = next(iter(stimuli.values()), None)
+        if stimulus is not None:
+            stimulus = self.model.prepare_stimulus(stimulus)
+            if stimulus.input_mode not in STIMULUS_TERMS:
+                raise ValueError(
+                    f"the brian2 backend has no term for a "
+                    f"{stimulus.input_mode!r} stimulus; it delivers "
+                    f"{sorted(STIMULUS_TERMS)}. The neuron backend gives this "
+                    "mode its own mechanism, and reading it as one of these "
+                    "would be a different experiment"
+                )
+
+        if stimulus is None:
             stimulus = Stimulus(
                 array=np.zeros(
                     [
@@ -398,7 +697,12 @@ class Env(EnvProtocol):
                     sys_idx = gid_to_idx.get(int(gid))
                     if sys_idx is not None:
                         expanded[:, sys_idx] += stimulus.array[:, col_idx]
-                stimulus = Stimulus(array=expanded, dt=stimulus.dt)
+                stimulus = Stimulus(
+                    array=expanded,
+                    dt=stimulus.dt,
+                    input_mode=stimulus.input_mode,
+                    units=stimulus.units,
+                )
 
         # Check for stimulus dt consistency across continued runs
         if not hasattr(self, "_stimulus_dt"):
@@ -409,34 +713,34 @@ class Env(EnvProtocol):
         # Left-pad stimulus to align with brian2's absolute time reference.
         # Brian2's TimedArray indexes from t=0 (simulation start), so for
         # continued runs (self.t > 0) the stimulus must be padded.
-        pad_rows = max(0, int(round(self.t / stimulus.dt)))
+        pad_rows = max(0, round(self.t / stimulus.dt))
         if pad_rows > 0:
             padding = np.zeros((pad_rows, stimulus.array.shape[1]))
-            stimulus.array = np.vstack((padding, stimulus.array))
+            stimulus = Stimulus(
+                array=np.vstack((padding, stimulus.array)),
+                dt=stimulus.dt,
+                input_mode=stimulus.input_mode,
+                units=stimulus.units,
+            )
 
+        self._remember_initial_state()
         t_start = self.t
+
+        monitor_origin = float(self._network.t / b2.ms)
         self._network.run(
             duration * b2.ms,
-            namespace={
-                "stim": b2.TimedArray(
-                    stimulus.array * b2.mV,
-                    dt=stimulus.dt * b2.ms,
-                )
-            },
+            namespace=stimulus_namespace(stimulus, stimulus.array.shape[-1], duration),
         )
         self.t += duration
 
         gids = []
         vv = []
         for population, monitor in self._voltage_monitors.items():
-            gids.append(
-                np.arange(
-                    monitor.source.gid_offset,
-                    monitor.source.gid_offset + len(monitor.source),
-                )
-            )
+            gids.append(np.asarray(monitor.source.gids)[np.asarray(monitor.record)])
             vv.append(
-                monitor.v[:, int(t_start / self._voltage_monitors_dt[population]) :]
+                monitor.v[
+                    :, int(monitor_origin / self._voltage_monitors_dt[population]) :
+                ]
                 / b2.mV
             )
 
@@ -451,19 +755,25 @@ class Env(EnvProtocol):
 
         ii = []
         tt = []
-        for population, monitor in self._spike_monitors.items():
+        for monitor in self._spike_monitors.values():
             ts = monitor.t / b2.ms
-            ii.append(monitor.i[ts >= t_start] + monitor.source.gid_offset)
-            tt.append(ts[ts >= t_start] - t_start)
+            ii.append(np.asarray(monitor.source.gids)[monitor.i[ts >= monitor_origin]])
+            tt.append(ts[ts >= monitor_origin] - monitor_origin)
+
+        run = (
+            Run(t0=t_start, duration=duration)
+            .add_spikes(concat(ii), concat(tt))
+            .add_voltage(concat(gids), concat(vv), dt=self.voltage_recording_dt)
+        )
 
         # membrane currents aligned to global gid order if enabled
         if len(self._membrane_monitors) == 0:
-            return concat(ii), concat(tt), concat(gids), concat(vv), None, None
+            return run
 
         # [T, n_neurons] matrix aligned to active neuron coordinates
         coords = self.active_neuron_coordinates()
         if coords is None or len(coords) == 0:
-            return concat(ii), concat(tt), concat(gids), concat(vv), None, None
+            return run
 
         all_gids = np.asarray(coords)[:, 0].astype(np.uint32)
         gid_to_index = {int(g): idx for idx, g in enumerate(all_gids)}
@@ -479,7 +789,8 @@ class Env(EnvProtocol):
         per_pop_data = {}
         for population, monitor in self._membrane_monitors.items():
             start_idx = int(
-                t_start / max(self._membrane_monitors_dt.get(population, 0.1), 1e-9)
+                monitor_origin
+                / max(self._membrane_monitors_dt.get(population, 0.1), 1e-9)
             )
             if isinstance(monitor, tuple):
                 # Two-compartment: (monitor_soma, monitor_dend)
@@ -508,13 +819,13 @@ class Env(EnvProtocol):
 
         T = int(max(lengths) if lengths else 0)
         if T == 0:
-            return concat(ii), concat(tt), concat(gids), concat(vv), None, None
+            return run
 
-        n_neurons = int(len(all_gids))
+        n_neurons = len(all_gids)
         currents = np.zeros((n_neurons * sections_per_neuron, T), dtype=np.float32)
 
         for population, data in per_pop_data.items():
-            base = int(self._populations[population].gid_offset)
+            pop_gids = np.asarray(self._populations[population].gids)
 
             if isinstance(data, tuple):
                 # Two-compartment: interleave soma/dend (soma0, dend0, soma1, dend1, ...)
@@ -523,7 +834,7 @@ class Env(EnvProtocol):
                     continue
                 n_pop = data_s.shape[0]
                 for k in range(n_pop):
-                    gid = base + k
+                    gid = pop_gids[k]
                     idx = gid_to_index.get(int(gid))
                     if idx is None:
                         continue
@@ -541,7 +852,7 @@ class Env(EnvProtocol):
                     continue
                 n_pop = data.shape[0]
                 for k in range(n_pop):
-                    gid = base + k
+                    gid = pop_gids[k]
                     idx = gid_to_index.get(int(gid))
                     if idx is None:
                         continue
@@ -552,9 +863,21 @@ class Env(EnvProtocol):
                         series = pad
                     elif series.shape[0] > T:
                         series = series[:T]
-                    currents[idx, :] = series
+                    currents[idx * sections_per_neuron, :] = series
 
-        return concat(ii), concat(tt), concat(gids), concat(vv), all_gids, currents
+        sections = (
+            np.tile(np.asarray(["soma", "dend"]), n_neurons)
+            if has_compartments
+            else None
+        )
+        return self._finish_extracellular(
+            run.add_current(
+                np.repeat(all_gids, sections_per_neuron),
+                currents,
+                dt=self.membrane_current_recording_dt,
+                sections=sections,
+            )
+        )
 
     def _iter_stdp_synapses(self):
         for key, S in self._synapses.items():
@@ -574,8 +897,11 @@ class Env(EnvProtocol):
         for key, S in self._iter_stdp_synapses():
             if len(S) > 0:
                 post_pop = self._populations[key[0]]
+                suffix = "_d" if getattr(S, "_compartment", "soma") == "dend" else ""
                 learn_int_var = (
-                    "learn_int_exc" if S.kind == "excitatory" else "learn_int_inh"
+                    f"learn_int_exc{suffix}"
+                    if S.kind == "excitatory"
+                    else f"learn_int_inh{suffix}"
                 )
                 S.last_int[:] = getattr(post_pop, learn_int_var)[S.j]
 
@@ -597,7 +923,7 @@ class Env(EnvProtocol):
         weights = {}
         for key, S in self._iter_stdp_synapses():
             if len(S) > 0:
-                post, pre, mech = key
+                post, pre, mech = key[0], key[1], key[-1]
                 w_plastic = np.array(S.w_plastic[:])
                 i_arr = np.array(S.i[:])
                 j_arr = np.array(S.j[:])
@@ -608,47 +934,39 @@ class Env(EnvProtocol):
         return weights
 
     def normalize_weights(self, target=None):
-        from collections import defaultdict
+        from livn.weights import normalize_weights
 
-        per_neuron = defaultdict(list)  # post_gid -> [(S, syn_idx, w_min, w_max)]
-
+        weight, w_min, w_max, group = [], [], [], []
+        refs = []  # (S, syn_idx)
+        group_ids: dict[tuple, int] = {}
         for key, S in self._iter_stdp_synapses():
             if len(S) == 0:
                 continue
+            pop = key[0]
+            w_arr = np.array(S.w_plastic[:])
             j_arr = np.array(S.j[:])
-            w_min_arr = np.array(S.w_min[:])
-            w_max_arr = np.array(S.w_max[:])
+            wmin_arr = np.array(S.w_min[:])
+            wmax_arr = np.array(S.w_max[:])
             for idx in range(len(S)):
-                per_neuron[(key[0], int(j_arr[idx]))].append(
-                    (S, idx, float(w_min_arr[idx]), float(w_max_arr[idx]))
-                )
+                gid = group_ids.setdefault((pop, int(j_arr[idx])), len(group_ids))
+                weight.append(float(w_arr[idx]))
+                w_min.append(float(wmin_arr[idx]))
+                w_max.append(float(wmax_arr[idx]))
+                group.append(gid)
+                refs.append((S, idx))
 
-        for (pop, j), conns in per_neuron.items():
-            t = target if target is not None else float(len(conns))
+        if not refs:
+            return self
 
-            free = list(conns)
-            clamped_sum = 0.0
-            for _ in range(20):
-                free_sum = sum(float(S.w_plastic[idx]) for S, idx, _, _ in free)
-                remaining = t - clamped_sum
-                if free_sum <= 0 or abs(free_sum - remaining) < 1e-12:
-                    break
-                scale = remaining / free_sum
-                next_free = []
-                for S, idx, w_min, w_max in free:
-                    new_w = float(S.w_plastic[idx]) * scale
-                    if new_w >= w_max:
-                        S.w_plastic[idx] = w_max
-                        clamped_sum += w_max
-                    elif new_w <= w_min:
-                        S.w_plastic[idx] = w_min
-                        clamped_sum += w_min
-                    else:
-                        S.w_plastic[idx] = new_w
-                        next_free.append((S, idx, w_min, w_max))
-                if len(next_free) == len(free):
-                    break
-                free = next_free
+        new_w = normalize_weights(
+            np.asarray(weight),
+            np.asarray(w_min),
+            np.asarray(w_max),
+            np.asarray(group),
+            target=target,
+        )
+        for (S, idx), w in zip(refs, new_w, strict=False):
+            S.w_plastic[idx] = float(w)
 
         return self
 
@@ -665,13 +983,30 @@ class Env(EnvProtocol):
         self.clear_monitors()
         return self
 
-    def clear(self):
+    def clear(self, reseed: bool = True):
+        if reseed:
+            self.reseed_noise()
+
         self.t = 0
         self.clear_monitors()
+        self._restore_initial_state()
 
         if hasattr(self, "_stimulus_dt"):
             del self._stimulus_dt
 
+        return self
+
+    def reseed_noise(self, stream: int | None = None):
+        if self.seed is None:
+            return self
+
+        if stream is None:
+            self._noise_stream += 1
+            stream = self._noise_stream
+        else:
+            self._noise_stream = int(stream)
+
+        b2.seed(int(self.seed) + stream * NOISE_STREAM_STRIDE)
         return self
 
     def clear_monitors(self):
@@ -700,10 +1035,10 @@ class Env(EnvProtocol):
         gc.collect()
 
         for p in spms:
-            self.record_spikes(p)
+            self._record_spikes(p)
 
         for p in vms:
-            self.record_voltage(p, dt=self._voltage_monitors_dt.get(p, 0.1))
+            self._record_voltage(p, dt=self._voltage_monitors_dt.get(p, 0.1))
 
         for p in mms:
             self._record_membrane_current(p, dt=self._membrane_monitors_dt.get(p, 0.1))
@@ -716,6 +1051,7 @@ class Env(EnvProtocol):
 
         self._network = b2.Network()
         self._populations = {}
+        self.__dict__.pop("_group_indices", None)
         self._synapses = {}
         self._noise_ops = set()
 
@@ -735,8 +1071,8 @@ class Env(EnvProtocol):
 
         for name, pop in self._populations.items():
             coords_array = self.system.coordinate_array(name)  # [n, 4] = gid, x, y, z
-            xyz_um = coords_array[:, 1:4]
-            assign_coords(pop, xyz_um * b2.um)
+            xyz = coords_array[:, 1:4]
+            assign_coords(pop, xyz * b2.um)
 
         sim = cleo.CLSimulator(self._network)
 

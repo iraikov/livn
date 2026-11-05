@@ -22,9 +22,9 @@ import numpy as np
 from livn import make
 from livn.stimulus import Stimulus
 
-env = make("EI2")
-env.record_spikes()
-env.record_voltage()
+env = make("EI")
+env = env.record_spikes()
+env = env.record_voltage()
 
 # Create a light pulse: 5 mW/mm² for 50ms on all neurons
 n_neurons = env.system.num_neurons
@@ -37,6 +37,16 @@ irradiance[500:1000, :] = 5.0  # light ON from 50ms to 100ms
 
 stim = Stimulus.from_irradiance(irradiance, dt=dt)
 it, t, iv, v, *_ = env.run(duration, stimulus=stim)
+```
+
+## Light together with a drive
+
+An optical experiment usually drives the cells by other means at the same time. Add the stimuli, and the backend delivers them in one run:
+
+```python
+drive = Stimulus.from_current(current, dt=dt)        # nA
+light = Stimulus.from_irradiance(irradiance, dt=dt)  # mW/mm²
+env.run(duration, stimulus=drive + light)
 ```
 
 ## Opsin models
@@ -57,6 +67,17 @@ C --Ga(φ)--> O --Gd--> D --Gr--> C
 
 where `Ga(φ) = ka · φᵖ / (φᵖ + φmᵖ)` depends on photon flux φ.
 
+### ChR2(H134R) (4-state)
+
+The four-state model of Williams et al. (2013), *Computational optogenetics: empirically-derived voltage- and light-sensitive channelrhodopsin-2 model*, PLoS Comput Biol 9(9): e1003220, as implemented for NEURON in ModelDB 244414. Two open states (O1, O2) and two closed states (C1, C2), with an activation variable `p` that follows the light with a 1.3 ms time constant:
+
+```
+C1 --ε1 F p--> O1 <--e12/e21--> O2 <--ε2 F p-- C2 --Gr--> C1
+     O1 --Gd1--> C1,            O2 --Gd2--> C2
+```
+
+The current is `gmax (A + B e^{V/C})/V (O1 + γ O2)(V − E)`, i.e. inwardly rectifying, with the closing rate `Gd1` and recovery `Gr` voltage dependent. All rates scale by Q10 from 22 °C to the model's `celsius`. It desensitizes, so the second of two pulses is weaker, which matters for pulse trains. Select it with `ReducedCalciumSomaDendrite(opsin="ChR2H134R")`; see [RCSD](/models/rcsd#opsin-configuration) for its parameters and per-cell expression. It is available on the NEURON, native and diffrax backends.
+
 ### RhO6c (6-state)
 
 An alternative six-state model (Grossman et al. 2011) available in the NEURON backend. It has two open states and two closed states, providing more accurate kinetics for sustained illumination:
@@ -75,7 +96,7 @@ class MyModel(ReducedCalciumSomaDendrite):
         return {
             "mechanism": "RhO6c",
             "sections": ["soma"],
-            "wavelength_nm": 473.0,
+            "wavelength": 473.0,
         }
 ```
 
@@ -96,9 +117,9 @@ fibers = np.array([
 light = LightArray(
     fiber_coordinates=fibers,
     numerical_aperture=0.37,
-    fiber_radius_um=100.0,
-    wavelength_nm=473.0,
-    scattering_coefficient=11.2,  # mm^-1
+    fiber_radius=100.0,
+    wavelength=473.0,
+    # tissue: Medium(optical=KubelkaMunk(scattering_per_mm=11.2, refractive_index=1.36))
 )
 
 # Power trace: [timesteps, n_fibers] in mW
@@ -134,22 +155,17 @@ stim_flux = stim.convert_to("photon_flux")
 stim_irr = stim_flux.convert_to("mW/mm2")
 ```
 
-The wavelength is read from `meta_data["wavelength_nm"]` (default: 473.0 nm). When using `LightArray`, the wavelength propagates automatically.
+The wavelength is read from `meta_data["wavelength"]` (default: 473.0 nm). When using `LightArray`, the wavelength propagates automatically.
 
 ## Backend details
 
 ### NEURON
 
-Each opsin POINT_PROCESS:
-- Is attached to the specified cell section (e.g. soma at midpoint 0.5)
-- Receives photon flux (`phi`) via CVode scatter/gather callbacks each timestep
-- Injects photocurrent into the host section
-
-The irradiance stimulus is automatically converted to photon flux before delivery.
+RhO3c is a POINT_PROCESS at the midpoint of the section; ChR2H134R a density mechanism on every segment. Either receives the light each timestep through a CVode scatter/gather callback: RhO3c as photon flux (`phi`, converted from the irradiance), ChR2H134R as irradiance (`Irradiance`, mW/mm²).
 
 ### Diffrax
 
-In the Diffrax backend, the opsin dynamics are integrated directly into the ODE system. The RhO3c state variables (C, O) are appended to the neuron state vector and solved alongside the membrane dynamics. This makes the full optical stimulation pathway end-to-end differentiable.
+In the Diffrax backend, the opsin dynamics are integrated directly into the ODE system. The opsin's state variables (C, O for RhO3c; O1, O2, C1, p for ChR2H134R) are appended to the neuron state vector and solved alongside the membrane dynamics. The ChR2H134R conductance is one value per cell (`opsin_gmax`), differentiable like the light. This makes the full optical stimulation pathway end-to-end differentiable.
 
 ```python
 import os
@@ -158,7 +174,7 @@ os.environ["LIVN_BACKEND"] = "diffrax"
 import jax
 from livn import make
 
-env = make("EI2")
+env = make("EI")
 # Gradients through opsin dynamics are available
 ```
 

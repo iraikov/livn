@@ -15,16 +15,55 @@ def get_version() -> str:
 __version__: str = get_version()
 
 
-def make(system_url: str = "hf://datasets/livn-org/livn/systems/graphs/EI1"):
-    """Initializes a default env from a system directory"""
+def make(source="EI", *, cls=None, **kwargs):
+    """Build a ready-to-run env:
+
+        env = livn.make("EI")                       # a predefined culture
+        env = livn.make("runs/bursting/env.json")   # a promoted document
+        env = livn.make(document)                   # the same, already loaded
+        env = livn.make(spec, comm=comm)            # a bare system spec
+        env = livn.make(2600)                       # cells, no graph
+
+    Args:
+        source: A predefined name, a path to an `env.json`, a loaded document,
+            a described system (`{"cls": ..., "kwargs": ...}`), a `System`, a
+            `{population: count}` mapping, or a number of cells.
+        cls: The env class, e.g. `DistributedEnv`; `livn.env.Env` by default.
+    """
+    from collections.abc import Mapping
+
     from livn.env import Env
-    from livn.system import fetch
+    from livn.system import predefined_document
 
-    env = Env(fetch(system_url)).init()
+    def as_document(source) -> dict:
+        if isinstance(source, str):
+            if not source.endswith(".json"):
+                source = predefined_document(source)
 
-    if (params := env.system.default_params()) is not None:
-        env.set_params(params)
-    else:
-        env.apply_model_defaults()
+            import json as _json
 
-    return env
+            try:
+                with open(source) as _f:
+                    loaded = _json.load(_f)
+            except (OSError, ValueError):
+                return {"system": source}
+            if isinstance(loaded, Mapping) and "system" in loaded:
+                return {
+                    **{k: v for k, v in loaded.items() if k != "system"},
+                    "system": source,
+                }
+            return {"system": source}
+
+        if isinstance(source, Mapping):
+            if "system" in source and "cls" not in source:
+                return dict(source)
+            return {"system": dict(source)}
+
+        if hasattr(source, "serialize") and hasattr(source, "populations"):
+            from livn.types import _describe
+
+            return {"system": _describe(source)}
+
+        return {"system": source}
+
+    return (cls or Env).from_json(as_document(source), **kwargs)

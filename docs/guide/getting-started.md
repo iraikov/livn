@@ -21,40 +21,22 @@ See the [Installation guide](/installation/) for more details, including backend
 ## Running simulations
 
 ```python
-from livn import make
+from livn.env import Env
+from livn.system import Monolayer
 
-env = make('S1')
+env = Env(Monolayer(total_cells=650)).init()
 
-env.record_spikes()
-env.record_voltage()
+env = env.record_spikes()
+env = env.record_voltage()
 
 it, t, iv, v, *_ = env.run(100)
 
 print("Initial voltages: ", v[:, 0])
 ```
 
-## Using the Dataset
-
-```python
-from livn.io import MEA
-from datasets import load_dataset
-
-system_name = "S1"
-dataset = load_dataset("livn-org/livn", name=system_name)
-sample = dataset["train"][0]
-it = sample["trial_it"][0]
-t = sample["trial_t"][0]
-
-# use a multi-electrode array to 'observe' the data
-mea = MEA.from_directory("./systems/graphs/" + system_name)
-cit, ct = mea.channel_recording(system.neuron_coordinates, it, t)
-
-print("Spikes in channel 0:")
-print(ct[0])
-```
-
 ## Next Steps
 
+- Read the [units convention](/guide/concepts/units)
 - Learn about the available [backends](/guide/backends)
 - Explore [examples](/examples/)
 

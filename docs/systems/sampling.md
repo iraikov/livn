@@ -23,15 +23,15 @@ Via the CLI:
 
 ```sh
 livn systems sample \
-    system=./systems/graphs/EI2 \
-    duration=5000 \
+    system=./systems/graphs/EI \
+    decoding='["systems.sample.Raw", {"duration": 5000}]' \
     samples=1000 \
     output_directory=./my_dataset \
     --launch
 
 # Merge individual samples into a Hugging Face Dataset
 livn systems sample \
-    system=./systems/graphs/EI2 \
+    system=./systems/graphs/EI \
     output_directory=./my_dataset \
     --merge
 ```
@@ -42,8 +42,8 @@ Or equivalently in Python:
 from machinable import get
 
 sampler = get("sample", {
-    "system": "./systems/graphs/EI2",
-    "duration": 5000,
+    "system": "./systems/graphs/EI",
+    "decoding": ("systems.sample.Raw", {"duration": 5000}),
     "samples": 1000,
     "output_directory": "./my_dataset",
 })
@@ -55,17 +55,20 @@ sampler.merge()
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `system` | `./systems/graphs/EI2` | Path to the system |
+| `system` | `./systems/graphs/EI` | Path to the system |
 | `model` | `None` | Model class (None = system default) |
-| `duration` | `31000` | Simulation duration per sample (ms) |
-| `samples` | `100` | Number of samples to generate |
+| `io` | `None` | IO device (None = the system's own array) |
+| `selection` | `None` | Subselection of the system to simulate |
+| `params` | `None` | Parameter overrides (None = the system's stored parameters) |
+| `samples` | `100` | Number of samples to generate, or a `(train, test)` split |
 | `noise` | `True` | Enable background noise |
-| `encoding` | `systems.sample.WithouInput` | Encoding class (dotted path) |
-| `encoding_kwargs` | `{}` | Keyword arguments for the encoding |
-| `decoding` | `systems.sample.Raw` | Decoding class (dotted path) |
-| `decoding_kwargs` | `{}` | Keyword arguments for the decoding |
-| `output_directory` | - | Where to save individual samples |
+| `inputs` | `None` | Design deciding what each sample is run with (None = the sample index) |
+| `encoding` | `systems.sample.WithoutInput` | Encoding class (dotted path) |
+| `decoding` | `("systems.sample.Raw", {"duration": 31000})` | Decoding class, which also sets the duration of each sample |
+| `output_directory` | `None` | Where to save individual samples (None = the run's own `samples/`) |
 | `nprocs_per_worker` | `1` | MPI ranks per simulation worker |
+| `ranks` | `-1` | MPI ranks to request when launching (-1 reads `MPI_RANKS`) |
+| `nodes` | `None` | Nodes to request when launching |
 
 ### Custom encoding
 
@@ -77,10 +80,11 @@ livn systems sample encoding=my_module.MyEncoding --launch
 
 ### Custom decoding
 
-The default decoding (`Raw`) records spikes, voltages, and membrane currents. Customize with a [Decoding](/guide/concepts/decoding) class:
+The default decoding (`Raw`) records spikes, voltages, and membrane currents for 31 s. To customize, use:
 
 ```sh
-livn systems sample decoding=my_module.MyDecoding --launch
+livn systems sample decoding='["systems.sample.Raw", {"duration": 5000, "voltages": false}]' --launch
+livn systems sample decoding='["my_module.MyDecoding", {"duration": 5000}]' --launch
 ```
 
 ## Running at scale
@@ -89,7 +93,7 @@ Dataset generation is parallelized via MPI using livn's `DistributedEnv`. To run
 
 ```sh
 livn systems interface.remotes.mpi sample \
-    system=./systems/graphs/EI3 \
+    system=./systems/graphs/EI \
     output_directory=./my_dataset \
     **resources='{"--n": 32}' \
     --launch
@@ -99,15 +103,25 @@ On Slurm clusters, use the `slurm` (or `tacc` for TACC systems) execution module
 
 ```sh
 livn systems slurm sample \
-    system=./systems/graphs/EI3 \
+    system=./systems/graphs/EI \
     output_directory=./my_dataset \
     **resources='{"--nodes": 2, "--ntasks-per-node": 56, "-p": "normal", "-t": "4:00:00"}' \
     --launch
 ```
 
-The execution module handles MPI launch commands, job submission, and resource allocation automatically. See the [machinable execution docs](https://machinable.org/guide/execution) for details.
+See the [machinable execution docs](https://machinable.org/guide/execution) for details.
 
-The controller process distributes simulation tasks to workers. Each completed simulation is saved as an individual pickle file in the output directory.
+Or size the job from the sampler's own configuration:
+
+```sh
+livn systems slurm sample \
+    system=./systems/graphs/EI \
+    nodes=2 ranks=56 \
+    **resources='{"-p": "normal", "-t": "4:00:00"}' \
+    --launch
+```
+
+Note that jobs are resumable in that only missing inputs are generated.
 
 ### Work distribution
 
@@ -116,7 +130,7 @@ With `N` MPI ranks and `nprocs_per_worker = P`:
 - `(N - 1) / P` workers run simulations in parallel
 - Each worker handles the full simulation for one sample at a time
 
-For large systems (EI3, EI4), use `nprocs_per_worker > 1` so that each simulation is itself parallelized across multiple ranks.
+For large systems (a full culture, or CA1), use `nprocs_per_worker > 1` so that each simulation is itself parallelized across multiple ranks.
 
 ## Merging samples
 
@@ -149,7 +163,7 @@ sampler.publish(repo_id="my-org/my-dataset")
 ```python
 from datasets import load_dataset
 
-dataset = load_dataset("livn-org/livn", name="EI2")
+dataset = load_dataset("livn-org/livn", name="EI")
 sample = dataset["train"][0]
 
 # Access spike data
@@ -162,11 +176,12 @@ t = sample["trial_t"][0]    # spike times
 Apply an [IO transformation](/guide/concepts/io) to see the data as it would appear in a real experiment:
 
 ```python
-from livn.io import MEA
-from livn.system import System
+from livn.io import MEA, electrode_array_coordinates_for_area
+from livn.system import NeuroH5System
 
-system = System("./systems/graphs/EI2")
-mea = MEA.from_directory("./systems/graphs/EI2")
+system = NeuroH5System("./systems/graphs/EI")
+(xmin, ymin, _), (xmax, ymax, _) = system.bounding_box
+mea = MEA(electrode_array_coordinates_for_area(200, ((xmin, ymin), (xmax, ymax))))
 
 cit, ct = mea.channel_recording(system.neuron_coordinates, it, t)
 print("Channel 0 spikes:", ct[0])
