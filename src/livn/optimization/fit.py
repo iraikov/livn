@@ -4,7 +4,7 @@ import functools
 import inspect
 import itertools
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -15,7 +15,13 @@ import jax.tree_util as jtu
 import numpy as np
 import optimistix as optx
 
-from livn.optimization.train import Best, EqxCheckpointer, FitState, History
+from livn.optimization.train import (
+    Best,
+    EqxCheckpointer,
+    FitState,
+    History,
+    _check_validate_order,
+)
 from livn.optimization.transforms import BIJECTORS, Bijector, bounded
 
 __all__ = [
@@ -29,11 +35,19 @@ __all__ = [
 ]
 
 
-def select(model, where):
-    """A bool pytree selecting the trainable leaves of ``where(model)``."""
-    mask = jtu.tree_map(lambda _: False, model)
-    chosen = where(model)
-    return eqx.tree_at(where, mask, jtu.tree_map(eqx.is_inexact_array_like, chosen))
+def select(model, where=None, *, exclude=None, arrays_only=False):
+    predicate = eqx.is_inexact_array if arrays_only else eqx.is_inexact_array_like
+    if where is None:
+        mask = jtu.tree_map(predicate, model)
+    else:
+        mask = jtu.tree_map(lambda _: False, model)
+        mask = eqx.tree_at(where, mask, jtu.tree_map(predicate, where(model)))
+    if exclude is not None:
+        excluded = {id(leaf) for leaf in jtu.tree_leaves(exclude(model))}
+        mask = jtu.tree_map(
+            lambda selected, leaf: selected and id(leaf) not in excluded, mask, model
+        )
+    return mask
 
 
 class Step(NamedTuple):
@@ -97,7 +111,7 @@ def _compile(fn, n_lead, vmap_axes, jit):
 
 
 class _Optax:
-    def __init__(self, tx, objective, jit, vmap_axes):
+    def __init__(self, tx, objective, jit, vmap_axes, accept=None):
         import optax
 
         self.tx = optax.with_extra_args_support(tx)
@@ -106,7 +120,7 @@ class _Optax:
             (value, aux), grads = jax.value_and_grad(objective, has_aux=True)(
                 raw, static, batch, key
             )
-            updates, state = self.tx.update(
+            updates, new_state = self.tx.update(
                 grads,
                 state,
                 raw,
@@ -116,7 +130,21 @@ class _Optax:
             )
             new = optax.apply_updates(raw, updates)
             norm, nans = _grad_stats(grads)
-            return Step(new, state, raw, value, aux, norm, nans, jnp.array(False))
+            finished = jnp.array(False)
+            if accept is None:
+                return Step(new, new_state, raw, value, aux, norm, nans, finished)
+            ok = jnp.asarray(accept(value, aux, grads), dtype=bool)
+            return Step(
+                _tree_where(ok, new, raw),
+                _tree_where(ok, new_state, state),
+                raw,
+                value,
+                aux,
+                norm,
+                nans,
+                finished,
+                ok,
+            )
 
         self._step = _compile(one, 2, vmap_axes, jit)
         self._init = eqx.filter_vmap(self.tx.init) if vmap_axes else self.tx.init
@@ -310,9 +338,13 @@ _NOT_A_SELECTION = object()
 
 
 class _Layout:
-    def __init__(self, model, params):
+    def __init__(self, model, params, freeze: Collection[str] = ()):
         self.leaves, self.treedef = jtu.tree_flatten(model)
-        self.grouped = isinstance(params, dict)
+        parameter_leaves, parameter_tree = jtu.tree_flatten(params)
+        is_mask = parameter_tree == self.treedef and all(
+            isinstance(flag, (bool, np.bool_)) for flag in parameter_leaves
+        )
+        self.grouped = isinstance(params, dict) and not is_mask
         self.train: dict = {}  # group -> indices of the leaves that train
         self.chosen: dict = {}  # group -> (treedef, indices) of what its selector returns
         self._slots = None
@@ -339,6 +371,19 @@ class _Layout:
                 self._add(None, got)
                 self.train[None] = sorted(self.train[None])
                 del self.chosen[None]
+
+        frozen = frozenset(freeze or ())
+        if frozen:
+            if not self.grouped:
+                raise ValueError("freeze= requires grouped params")
+            unknown = sorted(frozen - set(self.train), key=str)
+            if unknown:
+                raise KeyError(f"freeze names unknown parameter groups: {unknown}")
+            for label in frozen:
+                del self.train[label]
+                self.chosen.pop(label, None)
+            if not self.train:
+                raise ValueError("freeze cannot exclude every parameter group")
 
         taken: set = set()
         for indices in self.train.values():
@@ -622,10 +667,12 @@ def _prior_call(prior):
 
 def fit(
     model,
-    loss,
+    loss: Callable | None = None,
     *,
+    objective: Callable | None = None,
     data=None,
     params=None,
+    freeze: Collection[str] = (),
     transform=None,
     prior=None,
     optimizer=None,
@@ -637,19 +684,33 @@ def fit(
     mesh=None,
     key=None,
     jit: bool = True,
+    accept=None,
 ) -> Fit:
-    """Fit a callable pytree by gradient descent through its output.
+    """Fit a pytree by gradient descent.
 
-    ``model`` holds the trainable leaves and is the forward map that each step computes
-    ``output = model(batch)`` (``model()`` without ``data``; ``model(batch, key=...)`` when ``key``
-    is given and the callable takes one) and then ``loss(output, batch)``. A ``functools.partial``
-    is converted on entry to the pytree ``equinox.Partial``.
+    Supports three evaluation regimes:
+
+    - **Supervised (default):** ``model`` is callable and ``loss`` is given — runs
+      ``output = model(batch)`` then ``loss(output, batch)``.
+    - **Energy / self-contained callable:** ``model`` is callable and ``loss=None`` —
+      uses ``model(batch)`` directly as ``scalar`` or ``(scalar, aux_dict)``.
+    - **Direct model objective:** ``objective`` is given (or ``model`` is not callable
+      and ``loss`` is given) — runs ``objective(model, batch)`` directly without calling
+      ``model(batch)``, so non-callable pytrees or multi-regime objects like
+      :class:`livn.Env` can be fitted directly and returned as ``Fit.model``.
+
+    A ``functools.partial`` is converted on entry to the pytree ``equinox.Partial``.
 
     Args:
-        model: the callable pytree being fitted: a partial of an ``Env``, an inverse model, an
-            IO stack ...
+        model: the pytree being fitted: a callable model, a :class:`livn.Env`, an IO stack,
+            or any container of trainable leaves.
         loss: ``loss(output, batch) -> scalar`` or ``(scalar, aux_dict)``; ``output`` is what
-            ``model`` returned. ``aux`` reaches callbacks and the history.
+            ``model`` returned. ``aux`` reaches callbacks and the history. When ``None``,
+            ``model``'s output is used directly. When ``model`` is not callable and
+            ``objective`` is ``None``, ``loss`` is called as ``loss(model, batch)``.
+        objective: ``objective(model, batch) -> scalar`` or ``(scalar, aux_dict)`` (or
+            ``objective(model)`` when ``data=None``), bypassing ``model.__call__``.
+            Mutually exclusive with ``loss``.
         data: what ``model`` is called on and ``loss`` compares against, as ``batch``.
 
             - ``None``
@@ -679,6 +740,9 @@ def fit(
               names another group is an error.
             - a selector on its own: the same, so one that returns a dict is a dict of groups.
 
+        freeze: group names to hold fixed (requires grouped ``params``). Frozen groups move into
+            the static partition (zero gradient, no optimizer state) and are automatically dropped
+            from ``optimizer`` and ``transform`` dicts.
         transform: bijectors the optimizer steps through, ``{name: "log"|"logit"|(lo, hi)|
             Bijector}``. Names are group labels (or entries of theta when ``params`` is not a
             dict of groups); ``"bounded"`` needs its box, ``(lo, hi)`` or
@@ -706,27 +770,46 @@ def fit(
         key: PRNG key; ``model`` gets ``key=fold_in(key, step)`` (one split per problem when
             ``batched``) and must accept a ``key`` keyword
         jit: compile the step (``False`` to debug the objective)
+        accept: ``accept(value, aux, grads) -> bool`` scalar, traced inside the jitted step (and
+            vmapped per problem when ``batched``). When it is false the update is dropped: the
+            parameters and optimizer state stay as they were and ``stepped`` is ``False`` for that
+            step. Not supported with an optimistix minimiser.
 
     Returns:
         :class:`Fit`
     """
     import optax
 
+    if objective is not None and loss is not None:
+        raise ValueError("pass either `loss` or `objective`, not both")
+    if objective is None and not callable(model):
+        if loss is None:
+            raise ValueError(
+                "model is not callable; pass `objective=fn(model, batch)` or `loss=fn(model, batch)`"
+            )
+        objective, loss = loss, None
+
     if isinstance(model, functools.partial):
         model = eqx.Partial(model.func, *model.args, **model.keywords)
     prior_call = _prior_call(prior)
     pass_key = key is not None
-    if pass_key and not _accepts_key(model):
-        raise ValueError("key= is given, but the model takes no `key` keyword")
+    key_target = objective if objective is not None else model
+    if pass_key and not _accepts_key(key_target):
+        raise ValueError(
+            "key= is given, but the model/objective takes no `key` keyword"
+        )
 
     if mesh is not None and batched:
         raise ValueError("mesh and batched cannot be combined")
     if mesh is not None:
         mesh = _auto(mesh)
 
-    layout = _Layout(model, params)
+    frozen = frozenset(freeze or ())
+    layout = _Layout(model, params, freeze=frozen)
     static, raw = layout.split()
 
+    if isinstance(transform, dict) and frozen:
+        transform = {k: v for k, v in transform.items() if k not in frozen}
     if transform:
         _check_transform(raw, transform)
 
@@ -739,12 +822,19 @@ def fit(
         def constrain(r):
             return r
 
-    def objective(r, static, batch, key):
+    def eval_objective(r, static, batch, key):
         theta = constrain(r)
         m = layout.assemble(static, theta)
         kwargs = {"key": key} if pass_key else {}
-        output = m(**kwargs) if data is None else m(batch, **kwargs)
-        result = loss(output, batch)
+        if objective is not None:
+            result = (
+                objective(m, **kwargs)
+                if data is None
+                else objective(m, batch, **kwargs)
+            )
+        else:
+            output = m(**kwargs) if data is None else m(batch, **kwargs)
+            result = output if loss is None else loss(output, batch)
         value, aux = result if isinstance(result, tuple) else (result, {})
         if prior is not None:
             shown = layout.present(theta)
@@ -766,6 +856,8 @@ def fit(
     if optimizer is None:
         optimizer = optax.adam(1e-2)
     if isinstance(optimizer, dict):
+        if frozen:
+            optimizer = {k: v for k, v in optimizer.items() if k not in frozen}
         if not layout.grouped or set(optimizer) != set(raw):
             raise ValueError(
                 f"optimizer groups {sorted(optimizer, key=str)} must match params groups "
@@ -792,11 +884,13 @@ def fit(
                 "an optimistix minimiser is full-batch: data must be a fixed pytree, "
                 "not a stream of changing batches"
             )
-        stepper = _Optimistix(optimizer, objective, jit, vmap_axes)
+        if accept is not None:
+            raise ValueError("accept= is not supported with an optimistix minimiser")
+        stepper = _Optimistix(optimizer, eval_objective, jit, vmap_axes)
     else:
-        stepper = _Optax(optimizer, objective, jit, vmap_axes)
+        stepper = _Optax(optimizer, eval_objective, jit, vmap_axes, accept)
 
-    evaluate = _compile(objective, 1, vmap_axes, jit)
+    evaluate = _compile(eval_objective, 1, vmap_axes, jit)
 
     if key is not None and jnp.issubdtype(jnp.asarray(key).dtype, jax.dtypes.prng_key):
         key = jax.random.key_data(key)
@@ -825,6 +919,7 @@ def fit(
         )
 
         start = 0
+        restored_states: dict = {}
         latest = checkpoint.latest() if checkpoint is not None and resume else None
         if checkpoint is not None and latest is not None:
             template = (raw, opt_state, np.asarray(0), key)
@@ -833,12 +928,18 @@ def fit(
             if mesh is not None:
                 raw, opt_state = _replicate(mesh, (raw, opt_state))
             source = _Source(data, start, mesh)
+            reader = getattr(checkpoint, "callback_states", None)
+            restored_states = reader(latest) if reader is not None else {}
 
         history = History()
         history.batched = batched
         callbacks = [history, *callbacks]
+        _check_validate_order(callbacks)
         state = FitState(raw, opt_state, start, key, theta_of, checkpoint)
-        for callback in callbacks:
+        for i, callback in enumerate(callbacks):
+            saved_state = restored_states.get(f"{type(callback).__name__}:{i}")
+            if saved_state is not None:
+                callback.load_state_dict(saved_state)
             callback.on_fit_start(state)
 
         saved = start if start else None
@@ -876,7 +977,7 @@ def fit(
                 and (step + 1) % checkpoint.every == 0
                 and np.all(np.isfinite(loss_value))
             ):
-                _save(checkpoint, step + 1, state)
+                _save(checkpoint, step + 1, state, callbacks)
                 saved = step + 1
             stopped = stop
             if stop or stepper.done(result):
@@ -889,7 +990,7 @@ def fit(
         raw = state.raw
 
         if checkpoint is not None and saved != state.step and _finite(raw):
-            _save(checkpoint, state.step, state)
+            _save(checkpoint, state.step, state, callbacks)
 
         value, aux = evaluate(raw, args=(static, batch, step_key(state.step)))
         history.record(raw, np.asarray(value, dtype=float), jax.device_get(aux))
@@ -938,8 +1039,24 @@ def _finite(tree) -> bool:
     return all(bool(np.all(np.isfinite(np.asarray(x)))) for x in jtu.tree_leaves(tree))
 
 
-def _save(checkpoint, step, state):
-    checkpoint.save(step, state)
+def _takes_callbacks(save) -> bool:
+    try:
+        parameters = inspect.signature(save).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "callbacks" or p.kind is p.VAR_KEYWORD for p in parameters)
+
+
+def _save(checkpoint, step, state, callbacks=()):
+    states = {}
+    for i, callback in enumerate(callbacks):
+        got = callback.state_dict()
+        if got is not None:
+            states[f"{type(callback).__name__}:{i}"] = got
+    if states and _takes_callbacks(checkpoint.save):
+        checkpoint.save(step, state, callbacks=states)
+    else:
+        checkpoint.save(step, state)
     if jax.process_count() > 1:
         from jax.experimental import multihost_utils
 

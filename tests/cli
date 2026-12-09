@@ -72,6 +72,10 @@ if [[ -z "${VIRTUAL_ENV:-}" ]] && [[ -x "$PROJECT_DIR/.venv/bin/python" ]]; then
   export PATH="$VIRTUAL_ENV/bin:$PATH"
 fi
 
+# glibc reserves 64 MB of address space per thread arena; XLA, zarr and native
+# pools leave ~100 threads, which exhausts an address-space cap (prlimit --as)
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+
 # the order a failure is most likely to be informative
 VERIFY_TIERS=(unit contract concurrency gradients)
 
@@ -102,7 +106,7 @@ existing_tiers() {
 # Add a name to UNIT_SUFFIX_ALLOW only for an external one (a library argument
 # or a file format) that livn does not control: RSF 1's document fields
 # (livn.data.rsf).
-RSF_NAMES='electrode_coordinates_um|coordinates_um|output_radius_um|min_distance_um|input_radius_um|electrode_radius_um|culture_height_um|hardware_tick_rate_hz|placement_lag_ms|wavelength_nm|t_ms|latency_ms|position_um|radius_um|position_uncertainty_um'
+RSF_NAMES='electrode_coordinates_um|coordinates_um|output_radius_um|min_distance_um|input_radius_um|electrode_radius_um|culture_height_um|hardware_tick_rate_hz|placement_lag_ms|wavelength_nm|t_ms|latency_ms|position_um|radius_um|position_uncertainty_um|low_cut_hz|high_cut_hz|sigma_window_ms|dead_time_ms'
 UNIT_SUFFIX_ALLOW="(_per_ms|_per_um|:($RSF_NAMES))\$"
 unit_suffix_check() {
   local hits
@@ -147,10 +151,10 @@ case "$cmd" in
     status=0
     echo "=== fast tier: no backend ==="
     # shellcheck disable=SC2086
-    env JAX_PLATFORMS=cpu LIVN_BACKEND= pytest tests/unit -n auto $pytest_args || status=$?
+    env JAX_PLATFORMS=cpu LIVN_BACKEND= pytest tests/unit -n auto -m "not slow and not extended" $pytest_args || status=$?
     echo "=== fast tier: diffrax ==="
     # shellcheck disable=SC2086
-    env JAX_PLATFORMS=cpu LIVN_BACKEND=diffrax pytest tests/unit $pytest_args || status=$?
+    env JAX_PLATFORMS=cpu LIVN_BACKEND=diffrax pytest tests/unit -m "not slow and not extended" $pytest_args || status=$?
     exit $status
     ;;
 

@@ -93,6 +93,26 @@ def _doc(path):
         return json.load(f)
 
 
+def test_channel_descriptions_join_signal_rows_and_electrode_geometry(tmp_path):
+    session = str(tmp_path / "session")
+    store(_run(), session, _Env())
+    recording = rsf.RsfRecording(session)
+    descriptions = recording.channel_descriptions()
+    assert [item["id"] for item in descriptions] == [
+        str(x) for x in recording.channel_ids
+    ]
+    assert [item["row"] for item in descriptions] == list(
+        range(len(recording.channel_ids))
+    )
+    np.testing.assert_array_equal(
+        [item["position"] for item in descriptions],
+        [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+    )
+    assert all(
+        item["position_units"] == "um" and not item["bad"] for item in descriptions
+    )
+
+
 def test_a_saved_run_reads_back(tmp_path):
     run, env = _run(), _Env()
     session = str(tmp_path / "session")
@@ -129,6 +149,7 @@ def test_a_saved_run_reads_back(tmp_path):
     assert loaded.simulation["sources"]["ids"] == [0, 1, 2]
 
 
+@pytest.mark.extended
 def test_the_documents_say_what_ran(tmp_path):
     session = str(tmp_path / "session")
     store(
@@ -168,6 +189,7 @@ def test_the_documents_say_what_ran(tmp_path):
     assert load(session).run.t0 == pytest.approx(20.0)
 
 
+@pytest.mark.extended
 def test_rows_in_rank_order_project_like_rows_in_coordinate_order(tmp_path):
     env = _Env()
     # the sum runs in another order, so under jax's float32 it agrees to float32 precision
@@ -184,6 +206,7 @@ def _noisy_env(seed=7):
     return _Env(io=ComposedIO(None, [_Env().io, Noise(5.0, seed=seed)]))
 
 
+@pytest.mark.extended
 def test_withholding_records_its_stages(tmp_path):
     session = str(tmp_path / "session")
     store(
@@ -215,6 +238,7 @@ def test_withholding_records_its_stages(tmp_path):
     assert [next(iter(s["transform"])) for s in loaded.record["rows"]["0"]] == stages
 
 
+@pytest.mark.extended
 def test_the_traces_never_clip(tmp_path):
     with pytest.raises(RSFError, match="pass gain_uV >="):
         store(_run(), str(tmp_path / "session"), _Env(), gain_uV=1e-6)
@@ -233,6 +257,7 @@ def test_a_spike_outside_the_window_is_refused(tmp_path):
         store(run, str(tmp_path / "session"), _Env())
 
 
+@pytest.mark.extended
 def test_a_spike_at_the_window_end_lands_on_the_last_frame(tmp_path):
     session = str(tmp_path / "session")
     end = N_FRAMES * DT + 5e-11
@@ -241,6 +266,7 @@ def test_a_spike_at_the_window_end_lands_on_the_last_frame(tmp_path):
     np.testing.assert_allclose(load(session).run.spike_times, [(N_FRAMES - 1) * DT])
 
 
+@pytest.mark.extended
 def test_ground_truth_shares_the_frame_axis(tmp_path):
     run = _run()
     slow = run.add_voltage(
@@ -258,6 +284,7 @@ def test_multi_compartment_currents_need_section_names(tmp_path):
     store(unnamed, str(tmp_path / "b"), _Env(), voltage=True)
 
 
+@pytest.mark.extended
 def test_a_location_is_written_once(tmp_path):
     session = tmp_path / "session"
     session.mkdir()
@@ -266,6 +293,7 @@ def test_a_location_is_written_once(tmp_path):
         store(_run(), str(session), _Env())
 
 
+@pytest.mark.extended
 def test_the_author_is_written_only_when_given(tmp_path):
     named, unnamed = str(tmp_path / "named"), str(tmp_path / "unnamed")
     store(_run(), named, _Env(), author="Ada Lovelace")
@@ -285,6 +313,7 @@ def test_an_author_that_is_no_name_is_refused(tmp_path, author):
     assert not os.path.exists(tmp_path / "session")
 
 
+@pytest.mark.extended
 def test_a_case_twin_is_refused(tmp_path):
     (tmp_path / "Session").mkdir()
     if os.path.exists(tmp_path / "session"):
@@ -307,6 +336,7 @@ def test_unknown_withholding_is_refused(tmp_path, item):
         store(_run(), str(tmp_path / "session"), _Env(), withhold=[item])
 
 
+@pytest.mark.extended
 def test_the_stack_noise_is_applied_with_its_seed_and_regenerates(tmp_path):
     a, b, c = (tmp_path / n for n in "abc")
     store(_run(), str(a), _noisy_env(7))
@@ -324,6 +354,7 @@ def test_the_stack_noise_is_applied_with_its_seed_and_regenerates(tmp_path):
     assert spread == pytest.approx(5.0, rel=0.2)
 
 
+@pytest.mark.extended
 def test_a_stack_is_stored_and_read_back_whole(tmp_path):
     from livn.io import FIR, ElectrodeRC, Noise
 
@@ -346,6 +377,7 @@ def test_a_stack_is_stored_and_read_back_whole(tmp_path):
     ]
 
 
+@pytest.mark.extended
 def test_a_composition_is_stored_with_its_artifact_and_read_back_whole(tmp_path):
     from livn.conditions import Conditions
     from livn.io import (
@@ -408,6 +440,7 @@ def test_a_composition_is_stored_with_its_artifact_and_read_back_whole(tmp_path)
     )
 
 
+@pytest.mark.extended
 def test_a_composition_that_reads_the_inputs_needs_them(tmp_path):
     from livn.io import (
         Chain,
@@ -431,6 +464,7 @@ def test_a_composition_that_reads_the_inputs_needs_them(tmp_path):
         store(_run(), str(tmp_path / "s"), _Env(io=io))
 
 
+@pytest.mark.extended
 def test_a_recording_passed_to_store_is_the_one_stored(tmp_path):
     from livn.io import Chain, ElectrodeRC, ExtracellularPotential
 
@@ -448,6 +482,7 @@ def test_a_recording_passed_to_store_is_the_one_stored(tmp_path):
     assert load(session).io.recording.names == ("extracellular", "rc")
 
 
+@pytest.mark.extended
 def test_only_a_point_source_mea_is_an_operator(tmp_path):
     from livn.io import LightArray
 
@@ -457,6 +492,7 @@ def test_only_a_point_source_mea_is_an_operator(tmp_path):
         )
 
 
+@pytest.mark.extended
 def test_a_composed_io_records_through_its_outputs(tmp_path):
     from livn.io import LightArray
 
@@ -467,6 +503,7 @@ def test_a_composed_io_records_through_its_outputs(tmp_path):
     assert "stimulation_gain" not in observe and "input_radius_um" not in observe
 
 
+@pytest.mark.extended
 def test_an_incomplete_session_is_not_read(tmp_path):
     session = str(tmp_path / "session")
     store(_run(), session, _Env())
@@ -483,6 +520,7 @@ def test_an_incomplete_session_is_not_read(tmp_path):
         load(session)
 
 
+@pytest.mark.extended
 def test_a_loaded_run_stores_again_without_projecting(tmp_path):
     first, second = str(tmp_path / "first"), str(tmp_path / "second")
     store(_run(), first, _Env())
@@ -601,6 +639,7 @@ def test_a_section_without_a_coordinate_is_left_out_and_named():
     )
 
 
+@pytest.mark.extended
 def test_a_session_says_which_sections_are_in_its_traces(tmp_path):
     env = _AxonEnv()
     run, _ = _currents(["soma", "dend"])
@@ -615,6 +654,7 @@ def test_a_session_says_which_sections_are_in_its_traces(tmp_path):
 # -- the lazy recording ------------------------------------------------------------------
 
 
+@pytest.mark.extended
 def test_load_keeps_the_traces_on_disk(tmp_path):
     import pickle
 
@@ -646,6 +686,7 @@ def test_load_keeps_the_traces_on_disk(tmp_path):
     np.testing.assert_array_equal(again.read(0, 10, 7), window)
 
 
+@pytest.mark.extended
 def test_a_window_of_the_recording_is_a_run(tmp_path):
     session = str(tmp_path / "session")
     store(_run(), session, _Env(), voltage=True, currents=True)
@@ -671,6 +712,7 @@ def test_a_window_of_the_recording_is_a_run(tmp_path):
         recording.ground_truth("templates")
 
 
+@pytest.mark.extended
 def test_a_session_without_spikes_says_so(tmp_path):
     session = str(tmp_path / "session")
     store(_run().drop_spikes(), session, _Env())
@@ -679,6 +721,7 @@ def test_a_session_without_spikes_says_so(tmp_path):
     assert load(session).run.spikes is None
 
 
+@pytest.mark.extended
 def test_a_sorting_beside_the_session_reads_like_its_ground_truth(tmp_path):
     import shutil
 
@@ -691,7 +734,9 @@ def test_a_sorting_beside_the_session_reads_like_its_ground_truth(tmp_path):
     )
     recording = load(session).recording
 
-    assert recording.sortings() == ["sortings/sorter-1.zarr"]
+    (sorting,) = recording.sortings()
+    assert sorting.path == "sortings/sorter-1.zarr" and sorting.name == "sorter-1"
+    assert sorting.space == "source" and not sorting.original
     truth = recording.spikes()
     for name in ("sortings/sorter-1.zarr", "sorter-1"):
         sorted_ = recording.spikes(sorting=name)
@@ -717,6 +762,7 @@ def test_inputs_are_stored_on_the_frame_grid(tmp_path):
     assert record["livn"]["channels"] == [0, 1, 2]
 
 
+@pytest.mark.extended
 def test_a_policy_is_recorded_and_rendered(tmp_path):
     from livn.policy import BiphasicPulsePolicy
 
@@ -768,6 +814,7 @@ def test_a_policy_is_recorded_and_rendered(tmp_path):
     assert record["livn"]["stimulus"]["cls"].endswith("BiphasicPulsePolicy")
 
 
+@pytest.mark.extended
 def test_a_spec_only_stimulus_keeps_working_and_has_no_inputs(tmp_path):
     session = str(tmp_path / "session")
     store(_run(), session, _Env(), stimulus={"cls": "x.Y", "kwargs": {"a": 1}})
@@ -779,6 +826,7 @@ def test_a_spec_only_stimulus_keeps_working_and_has_no_inputs(tmp_path):
     assert load(session).conditions().inputs is None
 
 
+@pytest.mark.extended
 def test_inputs_must_fit_the_stimulating_channels(tmp_path):
     with pytest.raises(RSFError, match="has 2 channels"):
         store(
@@ -864,6 +912,7 @@ def test_a_light_session_round_trips(tmp_path):
     assert light.frame == "probe" and light.placement is None
 
 
+@pytest.mark.extended
 def test_several_devices_are_several_programs(tmp_path):
     io = _light_io(470.0, 590.0)
     inputs = np.zeros((N_FRAMES, 4), dtype=np.float32)
@@ -930,6 +979,7 @@ def test_several_devices_are_several_programs(tmp_path):
     )
 
 
+@pytest.mark.extended
 def test_a_device_rsf_cannot_place_gets_a_record_without_channels(tmp_path):
     from livn.io import LightArray
 
@@ -944,6 +994,7 @@ def test_a_device_rsf_cannot_place_gets_a_record_without_channels(tmp_path):
         recording.inputs(0, 0, 5)
 
 
+@pytest.mark.extended
 def test_a_masked_session_leaves_its_channels_unplaced(tmp_path):
     session = str(tmp_path / "masked")
     store(
@@ -971,6 +1022,7 @@ def physical(tmp_path, physical_session):
     return make
 
 
+@pytest.mark.extended
 def test_a_livn_session_states_its_clock_losses_and_clips(tmp_path):
     session = str(tmp_path / "session")
     store(_run(t0=20.0), session, _Env())
@@ -997,6 +1049,7 @@ def test_a_livn_session_states_its_clock_losses_and_clips(tmp_path):
     assert "coordinates_um" in load(session).simulation["sources"]
 
 
+@pytest.mark.extended
 def test_a_label_is_the_first_name_version(tmp_path):
     session = str(tmp_path / "session")
     store(_run(), session, _Env(), label="baseline")
@@ -1014,6 +1067,7 @@ def test_a_label_is_the_first_name_version(tmp_path):
     assert rsf.RsfRecording(str(tmp_path / "other")).label == "toy"
 
 
+@pytest.mark.extended
 def test_a_simulation_states_the_temperature_it_ran_at(tmp_path):
     plain = str(tmp_path / "plain")
     store(_run(), plain, _Env())
@@ -1043,6 +1097,7 @@ def test_a_simulation_states_the_temperature_it_ran_at(tmp_path):
     )
 
 
+@pytest.mark.extended
 def test_int32_traces_hold_what_int16_cannot(tmp_path):
     run = _run()
     env = _Env()
@@ -1057,6 +1112,7 @@ def test_int32_traces_hold_what_int16_cannot(tmp_path):
     np.testing.assert_allclose(recording.read(0, 0, N_FRAMES).T, uv, atol=gain)
 
 
+@pytest.mark.extended
 def test_rows_read_through_their_own_gains_at_either_width(physical):
     raw = np.asarray([[100_000, -3], [-70_000, 4]], dtype=np.int32)
     recording = physical(traces=raw, gains=[0.0596, 0.5], dtype="int32", clipped=[0, 2])
@@ -1070,6 +1126,7 @@ def test_rows_read_through_their_own_gains_at_either_width(physical):
     assert physical("uncounted").clipped_samples is None
 
 
+@pytest.mark.extended
 def test_ticks_and_frames_on_a_device_clock_of_another_rate(physical):
     # 25 kHz ticks at 10 kHz frames: a frame spans 2.5 ticks
     t0 = 912_384_050
@@ -1084,6 +1141,7 @@ def test_ticks_and_frames_on_a_device_clock_of_another_rate(physical):
     np.testing.assert_allclose(recording.elapsed([0, 10]), [0.0, 0.001])
 
 
+@pytest.mark.extended
 def test_ticks_beyond_float_precision_keep_their_differences(physical):
     t0 = 2**62 + 1  # past 2^53, where a float64 tick loses digits
     recording = physical(anchors=[(0, t0), (600, t0 + 700)])
@@ -1092,6 +1150,23 @@ def test_ticks_beyond_float_precision_keep_their_differences(physical):
     np.testing.assert_allclose(recording.elapsed([650]), [0.075])
 
 
+@pytest.mark.extended
+def test_frame_at_ignores_backwards_tick_anchors(physical):
+    # a minor backwards tick glitch around frame 510 does not make the clock unusable
+    t0 = 2**62 + 100
+    recording = physical(
+        anchors=[(0, t0), (500, t0 + 500), (510, t0 + 470), (600, t0 + 700)],
+        gaps=[(600, 100)],
+    )
+    ticks = np.asarray(
+        [t0 - 1, t0 + 250, t0 + 550, t0 + 650, t0 + 750, t0 + 1_200], dtype=np.uint64
+    )
+    np.testing.assert_allclose(
+        recording.frame_at(ticks), [np.nan, 250, 550, np.nan, 650, np.nan]
+    )
+
+
+@pytest.mark.extended
 def test_a_gap_cuts_the_frames_and_moves_time(physical):
     # the clock states the jump: frames 0..599, then 100 frames lost, then 600..999
     t0 = 1_000
@@ -1119,6 +1194,7 @@ def test_a_gap_cuts_the_frames_and_moves_time(physical):
     )
 
 
+@pytest.mark.extended
 def test_dropped_spans_leave_the_other_rows_whole(physical):
     recording = physical(dropped=[(100, 50, "a-001"), (900, 0, "a-000")])
     np.testing.assert_array_equal(recording.valid_spans(0), [[0, 100], [150, 1000]])
@@ -1130,6 +1206,7 @@ def test_dropped_spans_leave_the_other_rows_whole(physical):
     )
 
 
+@pytest.mark.extended
 def test_stim_markers_are_placed_on_frames(physical):
     t0 = 5_000
     recording = physical(
@@ -1143,6 +1220,7 @@ def test_stim_markers_are_placed_on_frames(physical):
     np.testing.assert_array_equal(markers.channel, ["hs0-070", "din-0", "hs0-070"])
 
 
+@pytest.mark.extended
 def test_the_current_name_description_and_notes(physical, rsf_note):
     item, other = "5b1f0c3e9a7d4e2b8c64d0a1f3e79b52", "0123456789abcdef0123456789abcdef"
     uid = "{:032x}".format
@@ -1220,6 +1298,7 @@ def test_the_current_name_description_and_notes(physical, rsf_note):
     assert physical("removed", notes=removed, label="first").label == "first"
 
 
+@pytest.mark.extended
 def test_what_livn_cannot_read_is_refused(tmp_path, physical, physical_session):
     with pytest.raises(RSFError, match="not sorted"):
         physical("unsorted", gaps=[(600, 10), (300, 5)])
@@ -1259,6 +1338,7 @@ def _light_record(scale=None, lag=250, **extra):
     }
 
 
+@pytest.mark.extended
 def test_records_without_the_neutral_members_have_no_stimulus(physical):
     written = [
         {"started_at": "2026-10-04T09:12:34Z", "program": {"segments": [[1, 5]]}},
@@ -1279,6 +1359,7 @@ def test_records_without_the_neutral_members_have_no_stimulus(physical):
         old.inputs(0, 0, 10)
 
 
+@pytest.mark.extended
 def test_the_best_placed_row_wins_its_key(physical):
     rows = [
         (100, "light/s1", 1.0, 0, 0, "marker"),
@@ -1311,6 +1392,7 @@ def test_the_best_placed_row_wins_its_key(physical):
     assert not got[400:, 1].any() and not got[:302, 1].any()
 
 
+@pytest.mark.extended
 def test_a_value_holds_across_a_window_without_events(physical):
     rows = [
         (10, "light/s1", 0.5, 0, 0, "marker"),
@@ -1322,6 +1404,7 @@ def test_a_value_holds_across_a_window_without_events(physical):
     np.testing.assert_allclose(recording.inputs(0, 895, 10)[:, 0], [0.5] * 5 + [0] * 5)
 
 
+@pytest.mark.extended
 def test_a_calibration_gives_a_light_its_full_scale(physical, rsf_note):
     rows = [
         (10, "light/s1", 0.5, 0, 0, "marker"),
@@ -1398,6 +1481,7 @@ def test_a_calibration_gives_a_light_its_full_scale(physical, rsf_note):
     assert removed.stimulus_full_scales()["light/s1"]["value"] == 2.0
 
 
+@pytest.mark.extended
 def test_a_conditions_table_gives_each_item_its_value_and_basis(physical):
     rows = [
         (0, "temperature", "mea_base", 37.0, "C", "setpoint"),
@@ -1448,6 +1532,7 @@ def _condition_note(rsf_note, item, at, value, basis, *, removed=False):
     }
 
 
+@pytest.mark.extended
 def test_a_condition_note_states_what_the_table_does_not(physical, rsf_note):
     uid = "{:032x}".format
     notes = {
@@ -1522,6 +1607,7 @@ def test_a_condition_note_states_what_the_table_does_not(physical, rsf_note):
     assert (at.value, at.basis, at.origin) == (36.9, "measured", "table")
 
 
+@pytest.mark.extended
 def test_a_calibration_version_gives_a_channel_its_wavelength(physical, rsf_note):
     rows = [(10, "light/s1", 1.0, 0, 0, "marker")]
     uid = "{:032x}".format
@@ -1591,6 +1677,7 @@ def test_a_calibration_version_gives_a_channel_its_wavelength(physical, rsf_note
     }
 
 
+@pytest.mark.extended
 def test_the_preparation_says_what_it_is(physical):
     prep = {
         "id": "culture-8",
@@ -1619,6 +1706,7 @@ def test_the_preparation_says_what_it_is(physical):
     assert physical("no-system").prep is None
 
 
+@pytest.mark.extended
 def test_a_derived_session_shows_when_its_source_was_recorded(physical, rsf_note):
     derived_from = {
         "recording_id": "1" * 32,
@@ -1712,6 +1800,7 @@ def _rig_channels(marks="light"):
     return {"kind": "channels", "backend": "sim-rig", "channels": channels}
 
 
+@pytest.mark.extended
 def test_the_channels_document_describes_what_is_not_an_electrode(physical):
     recording = physical(
         "rig",
@@ -1739,6 +1828,7 @@ def test_the_channels_document_describes_what_is_not_an_electrode(physical):
     assert physical("plain").channels() == {}
 
 
+@pytest.mark.extended
 def test_a_channel_version_restates_what_was_learnt_later(physical, rsf_note):
     uid = "{:032x}".format
 
@@ -1812,6 +1902,7 @@ def test_a_channel_version_restates_what_was_learnt_later(physical, rsf_note):
     assert physical("versions-alone", notes=notes).channels() == {}
 
 
+@pytest.mark.extended
 def test_the_marking_bit_of_a_program_is_found_by_marks(physical):
     rows = [
         (100, "light/s1", 1.0, 0, 0, "marker"),
@@ -1898,6 +1989,7 @@ def test_the_marking_bit_of_a_program_is_found_by_marks(physical):
     assert physical("bare", stimulation=[_light_record()]).marking_bit(0) is None
 
 
+@pytest.mark.extended
 def test_a_simulation_describes_no_other_channels(tmp_path):
     session = str(tmp_path / "simulated")
     store(_run(), session, _Env())
@@ -1907,6 +1999,7 @@ def test_a_simulation_describes_no_other_channels(tmp_path):
     assert rsf.RsfRecording(session).channels() == {}
 
 
+@pytest.mark.extended
 def test_a_growing_store_says_how_far_its_stimulus_is_final(
     physical, physical_session, tmp_path
 ):
@@ -1928,6 +2021,7 @@ def test_a_growing_store_says_how_far_its_stimulus_is_final(
     assert done.stimulus_final_to == 1000
 
 
+@pytest.mark.extended
 def test_the_reference_stimulus_session_reads(tmp_path):
     root = os.environ.get("LIVN_RSF_FIXTURES")
     if not root or not os.path.isdir(os.path.join(root or "", "stimulus")):
@@ -1949,6 +2043,7 @@ def test_the_reference_stimulus_session_reads(tmp_path):
     assert devices.sizes == (1, 1, 1)  # spot 1 measured, spot 2 relative, the contact
 
 
+@pytest.mark.extended
 def test_the_rsf_conformance_fixtures_read(tmp_path):
     """Every valid session of RSF's conformance kit opens and reads (``python
     rsf_fixtures.py <dir>`` beside the spec; ``LIVN_RSF_FIXTURES=<dir>``)."""
@@ -1998,6 +2093,7 @@ def _two_light_programs(stop=1.6):
     ]
 
 
+@pytest.mark.extended
 def test_each_program_is_a_record_with_its_plan(tmp_path):
     session = str(tmp_path / "programs")
     store(_run(), session, _Env(io=_light_io(470.0)), programs=_two_light_programs())
@@ -2055,6 +2151,7 @@ def test_each_program_is_a_record_with_its_plan(tmp_path):
     np.testing.assert_allclose(got, want)
 
 
+@pytest.mark.extended
 def test_a_check_reports_what_does_not_match_the_plan(tmp_path):
     session = str(tmp_path / "programs")
     store(_run(), session, _Env(io=_light_io(470.0)), programs=_two_light_programs())
@@ -2081,6 +2178,7 @@ def test_a_check_reports_what_does_not_match_the_plan(tmp_path):
     assert rsf.RsfRecording(plain).check_delivered(0)["planned"] is False
 
 
+@pytest.mark.extended
 def test_a_policy_program_states_its_origin(tmp_path):
     from livn.policy import BiphasicPulsePolicy
 
@@ -2111,6 +2209,7 @@ def test_a_policy_program_states_its_origin(tmp_path):
     np.testing.assert_allclose(delivered[5:11, 0], [-2, -2, 0, 2, 2, 0], rtol=1e-6)
 
 
+@pytest.mark.extended
 def test_programs_that_cannot_be_one_session_are_refused(tmp_path):
     io = _light_io(470.0)
     on = np.ones((10, 2), dtype=np.float32) * [1.0, 0.0]
@@ -2177,6 +2276,7 @@ def _prep(**extra):
     }
 
 
+@pytest.mark.extended
 def test_sessions_of_one_simulated_preparation_read_as_one(tmp_path):
     day15 = store(
         _run(),
@@ -2213,6 +2313,7 @@ def test_sessions_of_one_simulated_preparation_read_as_one(tmp_path):
         store(_run(), str(tmp_path / "bad"), _Env(), prep={"day": 3})
 
 
+@pytest.mark.extended
 def test_a_run_epoch_over_two_blocks_joins_across_sessions(tmp_path):
     run_item = "c0ffee" + "0" * 26
     epochs = [
@@ -2300,6 +2401,105 @@ def test_a_run_epoch_over_two_blocks_joins_across_sessions(tmp_path):
     assert len(joined) == 4  # the run once, and the three blocks
 
 
+@pytest.mark.extended
+def test_labels_merge_from_the_widest_epoch_to_the_event(tmp_path):
+    programs = _two_light_programs()
+    programs[0]["labels"] = {"trial": 1, "role": "single"}
+    programs[1]["labels"] = {"trial": 2, "block": "inner"}
+    programs[1]["event_labels"] = {0: {"role": "first"}, "2": {"role": "second"}}
+    epochs = [
+        {
+            "key": "run",
+            "frame": 0,
+            "end_frame": N_FRAMES,
+            "kind": "protocol",
+            "labels": {"block": "outer", "held_out": False, "level": np.float32(0.5)},
+        },
+        {
+            "key": "late",
+            "frame": 10,
+            "end_frame": N_FRAMES,
+            "kind": "block",
+            "parent": "run",
+            "programs": [1],
+            "labels": {"held_out": True},
+        },
+    ]
+    rec = rsf.RsfRecording(
+        store(
+            _run(),
+            str(tmp_path / "s"),
+            _Env(io=_light_io(470.0)),
+            programs=programs,
+            epochs=epochs,
+        )
+    )
+    assert [e["labels"] for e in rec.epochs()] == [
+        {"block": "outer", "held_out": False, "level": 0.5},
+        {"held_out": True},
+    ]
+    assert rec.labels(0) == {
+        "block": "outer",
+        "held_out": False,
+        "level": 0.5,
+        "trial": 1,
+        "role": "single",
+    }
+    assert rec.labels(1) == {
+        "block": "inner",
+        "held_out": True,
+        "level": 0.5,
+        "trial": 2,
+    }
+    assert rec.labels(1, event=2)["role"] == "second"
+    assert "role" not in rec.labels(1, event=1)
+    rows = rec.stim_events()
+    labelled = rec.stim_event_labels()
+    assert len(labelled) == len(rows)
+    for program, event, labels in zip(
+        rows.program.tolist(), rows.event.tolist(), labelled, strict=True
+    ):
+        assert labels == rec.labels(program, event=event)
+    assert rsf.join_epochs([rec])[0]["labels"]["block"] == "outer"
+
+
+@pytest.mark.extended
+def test_labels_that_are_not_flat_or_name_no_event_are_refused(tmp_path):
+    def attempt(name, **program):
+        store(
+            _run(),
+            str(tmp_path / name),
+            _Env(io=_light_io(470.0)),
+            programs=[{**_two_light_programs()[0], **program}],
+        )
+
+    with pytest.raises(RSFError, match="string, number, boolean or null"):
+        attempt("nested", labels={"cell": [0.4, 20]})
+    with pytest.raises(RSFError, match="not an identifier"):
+        attempt("name", labels={"two words": 1})
+    with pytest.raises(RSFError, match="not finite"):
+        attempt("nan", labels={"level": float("nan")})
+    with pytest.raises(RSFError, match="not in its plan"):
+        attempt("event", event_labels={99: {"role": "test"}})
+    with pytest.raises(RSFError, match="keyed by event"):
+        attempt("key", event_labels={"first": {"role": "test"}})
+
+
+@pytest.mark.extended
+def test_a_record_without_labels_reads_empty(tmp_path):
+    rec = rsf.RsfRecording(
+        store(
+            _run(),
+            str(tmp_path / "s"),
+            _Env(io=_light_io(470.0)),
+            programs=_two_light_programs(),
+        )
+    )
+    assert "labels" not in rec.stimulation_records()[0]
+    assert rec.labels(0) == {} and all(d == {} for d in rec.stim_event_labels())
+
+
+@pytest.mark.extended
 def test_epochs_that_are_not_spans_of_the_session_are_refused(tmp_path):
     def attempt(name, epochs, **kwargs):
         store(_run(), str(tmp_path / name), _Env(), epochs=epochs, **kwargs)
@@ -2328,6 +2528,7 @@ def test_epochs_that_are_not_spans_of_the_session_are_refused(tmp_path):
         attempt("kind", [{"frame": 0, "kind": "wash_in"}])
 
 
+@pytest.mark.extended
 def test_an_epoch_whose_parent_is_missing_reads_at_the_top(tmp_path):
     session = store(
         _run(),
@@ -2342,6 +2543,7 @@ def test_an_epoch_whose_parent_is_missing_reads_at_the_top(tmp_path):
     )
 
 
+@pytest.mark.extended
 def test_the_description_notes_zone_and_other_documents_are_written(tmp_path):
     session = store(
         _run(),
@@ -2416,6 +2618,7 @@ class _CultureEnv(_Env):
 _CultureEnv.__module__ = "livn.backend.native.env"
 
 
+@pytest.mark.extended
 def test_the_ground_truth_tables_round_trip(tmp_path):
     io = _light_io(470.0)
     env = _CultureEnv(io=io)
@@ -2473,6 +2676,7 @@ def test_the_ground_truth_tables_round_trip(tmp_path):
     } in index
 
 
+@pytest.mark.extended
 def test_the_coupling_is_absent_under_a_source_position_mask(tmp_path):
     with pytest.warns(UserWarning, match="source positions"):
         session = store(
@@ -2493,6 +2697,7 @@ def test_the_coupling_is_absent_under_a_source_position_mask(tmp_path):
     assert recording.sources()["coordinates_um"] is None
 
 
+@pytest.mark.extended
 def test_ground_truth_tables_given_by_the_caller_are_checked(tmp_path):
     def attempt(name, **kwargs):
         store(_run(), str(tmp_path / name), _Env(io=_light_io(470.0)), **kwargs)
@@ -2526,6 +2731,7 @@ def test_ground_truth_tables_given_by_the_caller_are_checked(tmp_path):
     assert expressed["ChR2"]["reference"] == "the maximum"
 
 
+@pytest.mark.extended
 def test_without_the_new_keywords_a_session_is_written_as_before(tmp_path):
     inputs = np.zeros((N_FRAMES, 2), dtype=np.float32)
     inputs[5:20, 0] = 1.0
@@ -2553,6 +2759,7 @@ def test_without_the_new_keywords_a_session_is_written_as_before(tmp_path):
     assert rsf.RsfRecording(session).epochs() == []
 
 
+@pytest.mark.extended
 def test_a_calibration_states_the_latency_of_a_channel(physical, rsf_note):
     rows = [
         (100, "light/s1", 1.0, 0, 0, "marker"),
@@ -2579,6 +2786,64 @@ def test_a_calibration_states_the_latency_of_a_channel(physical, rsf_note):
     at_sample = recording.inputs(0, 0, 400, latency=True)[:, 0]
     np.testing.assert_array_equal(np.flatnonzero(delivered), np.arange(100, 300))
     np.testing.assert_array_equal(np.flatnonzero(at_sample), np.arange(120, 320))
+
+
+@pytest.mark.extended
+def test_calibration_power_curve_maps_physical_inputs_and_stimulus_io(
+    physical, rsf_note
+):
+    rows = [
+        (50, "light/s1", 0.1, 0, 0, "marker"),
+        (100, "light/s1", 0.25, 0, 1, "marker"),
+        (150, "light/s1", 0.5, 0, 2, "marker"),
+        (200, "light/s1", 1.0, 0, 3, "marker"),
+        (250, "light/s1", 0.0, 0, 4, "marker"),
+        (100, "light/s2", 0.5, 0, 5, "marker"),
+        (200, "light/s2", 0.0, 0, 6, "marker"),
+    ]
+    curve = [[0.0, 0.0], [0.1, 0.0], [0.25, 2.44], [0.5, 6.9], [1.0, 13.8]]
+    uid1 = "fedcba9876543210fedcba9876543210"
+    uid2 = "0123456789abcdef0123456789abcdef"
+    v1 = {
+        **rsf_note("light/s1", "2026-10-06T14:22:08.311904Z", "photodiode"),
+        "full_scale": {"units": "mW/mm2", "value": None},
+        "measured_at": "2026-10-06T14:05:00Z",
+        "method": "photodiode power sweep",
+        "power_curve": curve,
+    }
+    v2 = {
+        **rsf_note("light/s2", "2026-10-06T14:22:08.311904Z", "photodiode"),
+        "full_scale": {"units": "mW/mm2", "value": 10.0},
+        "measured_at": "2026-10-06T14:05:00Z",
+        "method": "photodiode full-scale",
+    }
+    notes = {
+        "stimulus_calibration": [
+            (f"20261006T142208.311904Z-{uid1}.json", v1),
+            (f"20261006T142208.311904Z-{uid2}.json", v2),
+        ]
+    }
+    recording = physical(
+        "power_curve", stimulation=[_light_record()], stim_events=rows, notes=notes
+    )
+    calibrations = recording.stimulus_calibrations()
+    assert calibrations["light/s1"]["power_curve"] == curve
+    assert calibrations["light/s2"]["power_curve"] is None
+    assert recording.stimulus_full_scales()["light/s1"]["value"] == pytest.approx(13.8)
+
+    phys = recording.inputs(0, 0, 300, physical=True)
+    np.testing.assert_allclose(
+        phys[[60, 110, 160, 210, 260], 0],
+        [0.0, 2.44, 6.9, 13.8, 0.0],
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(phys[[60, 110, 210], 1], [0.0, 5.0, 0.0], atol=1e-5)
+
+    io = recording.stimulus_io()
+    assert io.devices[0].power_curve == tuple((x, y) for x, y in curve)
+    assert io.devices[0].irradiance == pytest.approx(13.8)
+    assert io.devices[1].power_curve is None
+    assert io.devices[1].irradiance == pytest.approx(10.0)
 
 
 # -- a rig session's geometry: the probe as the IO, and where the spots are --------------
@@ -2658,6 +2923,7 @@ def _rig(physical, name, **kwargs):
     )
 
 
+@pytest.mark.extended
 def test_a_session_without_an_operator_has_its_probe_as_its_io(physical):
     recording = _rig(physical, "probe")
     io = recording.io
@@ -2687,6 +2953,7 @@ def test_a_session_without_an_operator_has_its_probe_as_its_io(physical):
     assert physical("bare").io is None and physical("bare2").electrode_rows == {}
 
 
+@pytest.mark.extended
 def test_spots_in_a_frame_of_their_own_are_named_and_warned_about(physical):
     # a calibration on another layout whose points name no electrode of the probe
     record = _calibrated_record(points=[{"from": [0, 0], "to": [0, 0], "label": "x"}])
@@ -2711,6 +2978,7 @@ def test_spots_in_a_frame_of_their_own_are_named_and_warned_about(physical):
         )
 
 
+@pytest.mark.extended
 def test_a_record_without_a_stated_frame_is_in_the_probe_frame(physical, recwarn):
     plain = _rig(physical, "plain", stimulation=[_light_record(scale=1.0)])
     assert plain.stimulus_frame(0)["frame"] == "probe"
@@ -2723,6 +2991,7 @@ def test_a_record_without_a_stated_frame_is_in_the_probe_frame(physical, recwarn
     assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
 
 
+@pytest.mark.extended
 def test_labelled_calibration_points_place_the_spots(physical, recwarn):
     recording = _rig(physical, "fit", stimulation=[_calibrated_record()])
     stated = recording.stimulus_frame(0)
@@ -2739,6 +3008,7 @@ def test_labelled_calibration_points_place_the_spots(physical, recwarn):
     assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
 
 
+@pytest.mark.extended
 def test_a_given_placement_moves_the_spots_into_the_probe_frame(physical, recwarn):
     record = _calibrated_record(points=[])
     recording = _rig(physical, "placed", stimulation=[record])
@@ -2791,6 +3061,7 @@ def _position_version(rsf_note, item, at, x, y, wiring=_MAP_WIRING, **stated):
     }
 
 
+@pytest.mark.extended
 def test_a_calibration_version_states_where_a_spot_is(physical, rsf_note, recwarn):
     uid = "0123456789abcdef0123456789abcdef"
     first = _position_version(
@@ -2875,3 +3146,308 @@ def test_a_calibration_version_states_where_a_spot_is(physical, rsf_note, recwar
     )
     assert ignored.stimulus_calibrations()["light/s1"]["position"] is None
     assert ignored.stimulus_io().placement["by"] == "calibration"
+
+
+# sorting stores, original and added stores, omitted samples
+
+
+def _method(**kw):
+    from livn.io.detection import threshold_method
+
+    return threshold_method(**({"k": 1.0, "sigma_window": 1.0} | kw))
+
+
+def _noisy_session(tmp_path, name="session", **kw):
+    session = str(tmp_path / name)
+    store(_run(), session, _Env(), gain_uV=1e-6, dtype="int32", **kw)
+    return session
+
+
+@pytest.mark.extended
+def test_the_session_lists_its_original_stores_and_every_derived_store_its_id(tmp_path):
+    session = _noisy_session(tmp_path, voltage=True, sortings={"live": _method()})
+    group = _attrs(os.path.join(session, "traces.zarr", "rsf"))
+    # the stores beside traces.zarr, which carries the list
+    assert group["stores"] == [
+        "ground_truth/spikes.zarr",
+        "ground_truth/voltage.zarr",
+        "sortings/live.zarr",
+    ]
+    assert "finished_at" in group
+    ids = set()
+    for relative in group["stores"]:
+        attributes = _attrs(os.path.join(session, relative, "rsf"))
+        assert re.fullmatch(r"[0-9a-f]{32}", attributes["store_id"])
+        ids.add(attributes["store_id"])
+    assert len(ids) == 3
+    assert load(session).recording.original_stores == group["stores"]
+
+
+@pytest.mark.extended
+def test_a_threshold_sorting_is_written_with_the_session(tmp_path):
+    from livn.io.detection import Detector
+    from livn.utils import canonical_hash
+
+    method = _method()
+    session = _noisy_session(tmp_path, sortings={"live": method})
+    recording = load(session).recording
+
+    (sorting,) = recording.sortings()
+    assert sorting.path == "sortings/live.zarr" and sorting.original
+    assert sorting.space == "channel" and sorting.role == "acquisition"
+    assert sorting.method_hash == canonical_hash(method) and sorting.coverage
+
+    events = recording.spikes(sorting="live")
+    assert isinstance(events, rsf.SortingEvents) and events.space == "channel"
+    np.testing.assert_array_equal(events.units, [0, 1, 2])  # the rows it searched
+    np.testing.assert_allclose(events.coverage, [[0.0, N_FRAMES * DT]])
+    np.testing.assert_allclose(recording.coverage(sorting), events.coverage)
+
+    # the events are the detector's on the rows a reader of the session gets
+    found = Detector.detect(recording.read(0, 0, N_FRAMES), recording.fs, method)
+    want = sorted(
+        (int(f), row) for row, frames in enumerate(found.frames) for f in frames
+    )
+    assert len(want) > 3
+    got = sorted(
+        zip(
+            np.round(events.times / DT).astype(int).tolist(),
+            events.ids.tolist(),
+            strict=True,
+        )
+    )
+    assert got == want
+
+    extraction = recording.extraction("live")
+    assert extraction["method"] == method
+    assert extraction["state_from_frame"] == 10  # the 1 ms sigma window
+    assert extraction["software"]["producer"] == "livn" and extraction["dropped"] == 0
+
+    store_dir = os.path.join(session, "sortings", "live.zarr")
+    record = _attrs(store_dir)["annotations"]["rsf_provenance"]
+    assert record["space"] == "channel" and sorted(record["rows"]) == ["0", "1", "2"]
+    assert [next(iter(s["transform"])) for s in record["rows"]["0"]] == [
+        "observe",
+        "bandpass",
+        "extract",
+    ]
+    assert record["rows"]["0"][-1]["transform"]["extract"] == {"method": "threshold"}
+    group = rsf._zarr().open_group(store_dir, mode="r")
+    np.testing.assert_allclose(group["properties/sigma_uV"][:], found.sigma_uV)
+    np.testing.assert_allclose(group["properties/threshold_uV"][:], found.threshold_uV)
+    np.testing.assert_array_equal(group["unit_ids"][:], ["0", "1", "2"])
+
+    index = _doc(os.path.join(session, "traces.zarr", "rsf", "stores.json"))
+    assert {
+        "path": "sortings/live.zarr",
+        "space": "channel",
+        "written_by": "livn",
+    } in index
+
+
+@pytest.mark.extended
+def test_a_detection_added_later_ends_in_its_store_id(tmp_path):
+    session = _noisy_session(tmp_path, sortings={"live": _method()})
+    stores_before = _attrs(os.path.join(session, "traces.zarr", "rsf"))["stores"]
+
+    relative = rsf.detect(session, _method())
+    match = re.fullmatch(
+        r"sortings/threshold-([0-9a-f]{12})-([0-9a-f]{32})\.zarr", relative
+    )
+    assert match is not None
+    group = _attrs(os.path.join(session, relative, "rsf"))
+    assert group["store_id"] == match.group(2)
+    assert group["extraction"]["method_hash"].startswith(match.group(1))
+
+    recording = load(session).recording
+    live, added = recording.sortings()
+    assert live.original and not added.original and added.path == relative
+    assert added.role == "analysis" and added.method_hash == live.method_hash
+    # the same rule on the same rows: the same events
+    a, b = recording.spikes(sorting=live), recording.spikes(sorting=added)
+    np.testing.assert_array_equal(a.ids, b.ids)
+    np.testing.assert_array_equal(a.times, b.times)
+    # added stores never touch the session's list; the copy's index has it
+    assert (
+        _attrs(os.path.join(session, "traces.zarr", "rsf"))["stores"] == stores_before
+    )
+    index = _doc(os.path.join(session, "traces.zarr", "rsf", "stores.json"))
+    assert {"path": relative, "space": "channel", "written_by": "livn"} in index
+
+    # a written removal retires the store; it stays on disk until reclaimed
+    removal = {
+        "item": added.store_id,
+        "removed": True,
+        "at": "2026-11-05T10:00:00.000000Z",
+        "author": "Mara Okafor",
+    }
+    folder = os.path.join(session, "traces.zarr", "rsf", "notes", "store")
+    os.makedirs(folder)
+    with open(
+        os.path.join(folder, f"20261105T100000.000000Z-{'1' * 32}.json"), "w"
+    ) as f:
+        json.dump(removal, f)
+    assert [s.path for s in load(session).recording.sortings()] == [live.path]
+
+
+@pytest.mark.extended
+def test_a_store_that_does_not_conform_says_so(tmp_path):
+    session = _noisy_session(tmp_path, sortings={"live": _method()})
+    node = os.path.join(session, "sortings", "live.zarr", "rsf", "zarr.json")
+    with open(node) as f:
+        document = json.load(f)
+    document["attributes"]["extraction"]["method"]["threshold"]["k"] = 3.0
+    with open(node, "w") as f:
+        json.dump(document, f)
+    recording = load(session).recording
+    with pytest.raises(RSFError, match="method_hash"):
+        recording.extraction("live")
+    recording.spikes(sorting="live")  # the events still read
+
+    coverage = rsf._zarr().open_group(
+        os.path.join(session, "sortings", "live.zarr", "rsf", "coverage"), mode="r+"
+    )
+    coverage["frame_start"].resize((2,))
+    coverage["n_frames"].resize((2,))
+    coverage["frame_start"][:] = [0, 10]
+    coverage["n_frames"][:] = [20, 5]
+    with pytest.raises(RSFError, match="ascending and disjoint"):
+        recording.coverage("live")
+
+
+@pytest.mark.extended
+def test_a_bad_sorting_is_refused_before_anything_is_written(tmp_path):
+    with pytest.raises(RSFError, match=r"'live'.*causal"):
+        _noisy_session(
+            tmp_path,
+            sortings={
+                "live": {
+                    **_method(),
+                    "filter": {**_method()["filter"], "causal": False},
+                }
+            },
+        )
+    with pytest.raises(RSFError, match="store name"):
+        _noisy_session(tmp_path, name="other", sortings={"../x": _method()})
+    assert not os.path.exists(tmp_path / "session") and not os.path.exists(
+        tmp_path / "other"
+    )
+
+
+def _omit_samples(session, listed=True):
+    import shutil
+
+    traces = os.path.join(session, "traces.zarr", "traces_seg0")
+    os.remove(os.path.join(traces, "zarr.json"))  # the node first, then its chunks
+    shutil.rmtree(traces)
+    if listed:
+        local = os.path.join(session, "traces.zarr", "rsf", "local")
+        os.makedirs(local)
+        with open(os.path.join(local, "omitted.json"), "w") as f:
+            json.dump(
+                [
+                    {
+                        "path": "traces.zarr/traces_seg0",
+                        "at": "2026-11-05T10:00:00Z",
+                        "author": "Mara Okafor",
+                    }
+                ],
+                f,
+            )
+
+
+@pytest.mark.extended
+def test_a_copy_without_its_samples_reads_everything_else(tmp_path):
+    session = _noisy_session(
+        tmp_path,
+        sortings={"live": _method()},
+        description="a quiet day",
+        epochs=[{"key": "all", "frame": 0, "end_frame": 40, "kind": "baseline"}],
+    )
+    before = load(session).recording
+    live = before.spikes(sorting="live")
+    _omit_samples(session)
+
+    recording = load(session).recording
+    assert recording.samples_omitted
+    assert recording.description == "a quiet day"
+    assert recording.epochs()[0]["end_frame"] == 40
+    assert [s.path for s in recording.sortings()] == ["sortings/live.zarr"]
+    events = recording.spikes(sorting="live")
+    np.testing.assert_array_equal(events.ids, live.ids)
+    np.testing.assert_array_equal(events.times, live.times)
+    assert events.duration is None  # without the samples, the length is not known
+    np.testing.assert_array_equal(recording.spikes().ids, before.spikes().ids)
+    assert recording.extraction("live") == before.extraction("live")
+    assert recording.io is not None and recording.channel_ids.tolist() == [0, 1, 2]
+
+    for read in (
+        lambda: recording.read(0, 0, 10),
+        lambda: recording.num_samples(),
+        lambda: recording.valid_spans(),
+        lambda: recording.to_run(),
+    ):
+        with pytest.raises(rsf.Omitted, match=r"omitted here .* by Mara Okafor"):
+            read()
+    assert issubclass(rsf.Omitted, Missing)
+
+
+@pytest.mark.extended
+def test_samples_missing_without_an_omission_make_an_incomplete_copy(tmp_path):
+    session = _noisy_session(tmp_path)
+    _omit_samples(session, listed=False)
+    with pytest.raises(rsf.Omitted, match="this copy is incomplete"):
+        load(session).recording.read(0, 0, 10)
+
+
+@pytest.mark.extended
+def test_a_copy_without_samples_knows_its_length_from_a_ground_truth_series(tmp_path):
+    session = _noisy_session(tmp_path, voltage=True)
+    _omit_samples(session)
+    recording = load(session).recording
+    assert recording.num_samples() == N_FRAMES
+    assert recording.spikes().duration == pytest.approx(N_FRAMES * DT)
+    with pytest.raises(rsf.Omitted):
+        recording.read(0, 0, 1)
+
+
+@pytest.mark.extended
+def test_a_detection_searches_the_electrodes_and_the_reference_only(tmp_path):
+    session = _noisy_session(tmp_path)
+    names = load(session).recording.row_property("channel")
+    with open(os.path.join(session, "traces.zarr", "rsf", "channels.json"), "w") as f:
+        json.dump(
+            {
+                "kind": "channels",
+                "backend": "test",
+                "channels": {
+                    str(names[0]): {"kind": "reference", "label": "reference"},
+                    str(names[1]): {
+                        "kind": "analog_in",
+                        "label": "aux 1",
+                        "units": "uV",
+                    },
+                },
+            },
+            f,
+        )
+    relative = rsf.detect(session, _method())
+    group = rsf._zarr().open_group(os.path.join(session, relative), mode="r")
+    # an auxiliary input is no unit; the reference electrode is searched like any other
+    np.testing.assert_array_equal(group["unit_ids"][:], ["0", "2"])
+    np.testing.assert_array_equal(
+        group["properties/channel"][:], [str(names[0]), str(names[2])]
+    )
+
+
+@pytest.mark.extended
+def test_a_detection_can_take_the_sigma_a_live_detector_froze(tmp_path):
+    session = _noisy_session(tmp_path)
+    sigma = {"0": 1e-6, "1": 2e-6, "2": 3e-6}
+    relative = rsf.detect(session, _method(), sigma_uV=sigma)
+    group = rsf._zarr().open_group(os.path.join(session, relative), mode="r")
+    np.testing.assert_allclose(group["properties/sigma_uV"][:], [1e-6, 2e-6, 3e-6])
+    attributes = _attrs(os.path.join(session, relative, "rsf"))
+    assert attributes["extraction"]["state_from_frame"] == 0
+    with pytest.raises(RSFError, match="no sigma"):
+        rsf.detect(session, _method(), sigma_uV={"0": 1.0})

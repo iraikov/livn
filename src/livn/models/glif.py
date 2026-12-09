@@ -22,6 +22,7 @@ from livn.models.eventloop import (
     resample,
 )
 from livn.types import Model
+from livn.utils import is_traced
 
 PARAM_NAMES = (
     "tau_m",  # membrane time constant [ms]
@@ -48,11 +49,21 @@ MECHANISM_PARAM_NAMES = (
     "alpha",  # offset of the survival variable drawn at every reset [1]
 )
 
+FLOOR_PARAM_NAMES = ("lambda0",)  # [1/ms]
+
 NOISE_PARAM_NAMES = ("sigma_v",)  # [mV/sqrt(ms)]
 
 COUPLING_PARAM_NAMES = ("tau_syn",)  # synaptic current decay [ms]
 
-EXTRA_PARAM_NAMES = MECHANISM_PARAM_NAMES + NOISE_PARAM_NAMES + COUPLING_PARAM_NAMES
+BIAS_PARAM_NAMES = ("bias",)  # tonic per-cell bias current [pA]
+
+EXTRA_PARAM_NAMES = (
+    MECHANISM_PARAM_NAMES
+    + FLOOR_PARAM_NAMES
+    + NOISE_PARAM_NAMES
+    + COUPLING_PARAM_NAMES
+    + BIAS_PARAM_NAMES
+)
 
 ALL_PARAM_NAMES = PARAM_NAMES + EXTRA_PARAM_NAMES
 
@@ -98,8 +109,10 @@ DEFAULT_EXTRA_PARAMS = {
     "sigma": 1.0,
     "tau_s": 1.0,
     "alpha": 3e-2,
+    "lambda0": 0.0,
     "sigma_v": 0.0,
     "tau_syn": 5.0,
+    "bias": 0.0,
 }
 
 DEFAULT_PARAMS_FULL = {**DEFAULT_PARAMS, **DEFAULT_EXTRA_PARAMS}
@@ -143,6 +156,8 @@ _STATE_ATTRIBUTES = {
 
 RECORDABLE_STATES = tuple(_STATE_ATTRIBUTES)
 
+SYNAPTIC_RECORD = "i_syn"
+
 # What ``run`` records when its caller does not say
 DEFAULT_RECORD = frozenset({"spikes", "voltage"})
 
@@ -173,6 +188,7 @@ class StateLayout:
     size: int
     next_forced: int = -1
     mechanisms: tuple[int, ...] = ()
+    channels: int = 1
 
     @classmethod
     def of(
@@ -181,12 +197,16 @@ class StateLayout:
         escape: bool,
         forced: bool = False,
         mechanisms: tuple[int, ...] = (),
+        channels: int = 1,
     ) -> StateLayout:
+        channels = int(channels)
+        if channels < 1:
+            raise ValueError(f"a network needs at least one channel, got {channels}")
         size = 5
         i_syn = s = t_ref_end = next_forced = -1
         if coupled:
             i_syn = size
-            size += 1
+            size += channels
         if escape:
             s = size
             size += 1
@@ -204,11 +224,19 @@ class StateLayout:
             size=size + sum(mechanisms),
             next_forced=next_forced,
             mechanisms=mechanisms,
+            channels=channels if coupled else 1,
         )
 
     @property
     def coupled(self) -> bool:
         return self.i_syn >= 0
+
+    @property
+    def i_syn_columns(self) -> tuple[int, ...]:
+        """The synaptic current column of each channel, empty when uncoupled."""
+        if not self.coupled:
+            return ()
+        return tuple(range(self.i_syn, self.i_syn + self.channels))
 
     @property
     def escape(self) -> bool:
@@ -253,12 +281,15 @@ def trainable_param_names(
     mechanism: str = "hard",
     diffusion: bool = False,
     coupled: bool = False,
+    floor: bool = False,
 ) -> tuple[str, ...]:
     level = _check_level(level)
     mechanism = _check_mechanism(mechanism)
     excluded = set(LEVEL_ZEROED[level])
     if mechanism != "escape":
         excluded.update(MECHANISM_PARAM_NAMES)
+    if mechanism != "escape" or not floor:
+        excluded.update(FLOOR_PARAM_NAMES)
     if not diffusion:
         excluded.update(NOISE_PARAM_NAMES)
     if not coupled:
@@ -538,6 +569,17 @@ class GlifSolution(eqx.Module):
     segment_ts: Any = None  # (*samples, cells, nodes) in ms
     segment_ys: Any = None  # (*samples, cells, nodes, len(columns))
     columns: tuple = eqx.field(static=True, default=ALL_COLUMNS)
+    state_columns: tuple = eqx.field(static=True, default=())
+    synaptic_columns: tuple = eqx.field(static=True, default=())
+
+    def state(self, name: str):
+        """The sampled trace of one mechanism state, by name"""
+        named = dict(self.state_columns)
+        if name not in named:
+            raise KeyError(
+                f"unknown mechanism state {name!r}; expected one of {tuple(named)}"
+            )
+        return self.column(named[name])
 
     def column(self, index: int):
         """The sampled trace of one ODE state column"""
@@ -565,6 +607,13 @@ class GlifSolution(eqx.Module):
     @property
     def ascs(self):
         return jnp.stack([self.column(ASC_1), self.column(ASC_2)], axis=-1)
+
+    @property
+    def i_syn(self):
+        """``(*samples, cells, times, channels)`` synaptic currents"""
+        if not self.synaptic_columns:
+            raise AttributeError("an unconnected GLIF has no synaptic current")
+        return jnp.stack([self.column(c) for c in self.synaptic_columns], axis=-1)
 
     @property
     def num_spikes(self):
@@ -597,6 +646,17 @@ def _for_population(value, n: int, offset: int, rows=None):
     return array[offset : offset + n]
 
 
+def _per_channel(value, n_cells: int, channels: int):
+    """``(cells, channels)``, broadcast from the trailing axis"""
+    try:
+        return jnp.broadcast_to(value, (n_cells, channels))
+    except ValueError:
+        raise ValueError(
+            f"tau_syn of a {channels}-channel network must broadcast to "
+            f"(cells, channels) = ({n_cells}, {channels}), got {tuple(value.shape)}"
+        ) from None
+
+
 def _fallback_key(key):
     return jr.PRNGKey(0) if key is None else key
 
@@ -608,7 +668,7 @@ def _threshold_of(p, y):
 def _intensity(p, y):
     sigma = jnp.where(p["sigma"] > 0, p["sigma"], 1e-12)
     excess = (y[..., V] - _threshold_of(p, y)) / sigma
-    return jnp.exp(jnp.minimum(excess, EXP_CAP)) / p["tau_s"]
+    return jnp.exp(jnp.minimum(excess, EXP_CAP)) / p["tau_s"] + p["lambda0"]
 
 
 def _draw_survival(p, key, shape):
@@ -634,7 +694,8 @@ class GlifMechanism(eqx.Module):
     def drift(self, t, v, states, inputs):
         """``(current [cells] in pA into V, d states / dt [cells, len(states)])``
 
-        ``inputs`` is ``{name: [cells]}`` at ``t`` for every name in ``inputs``.
+        ``inputs`` is ``{name: [cells]}`` at ``t`` for every name in ``inputs``;
+        ``"dt"`` there is the step the states are integrated with.
         """
         raise NotImplementedError(f"{type(self).__name__} has no drift")
 
@@ -659,9 +720,11 @@ CELL_READS = ("theta_s", "theta_v", "threshold")
 
 MECHANISM_INPUTS = MECHANISM_STIMULI + CELL_READS
 
+SOLVER_READS = ("dt",)
+
 
 def _mechanism_modes(mechanisms) -> tuple[str, ...]:
-    skip = {"current", *CELL_READS}
+    skip = {"current", *CELL_READS, *SOLVER_READS}
     modes = (mode for m in mechanisms for mode in m.inputs if mode not in skip)
     return tuple(dict.fromkeys(modes))
 
@@ -684,14 +747,14 @@ def _check_mechanisms(mechanisms) -> None:
             raise TypeError(
                 f"a GLIF mechanism is a GlifMechanism, not {type(mechanism).__name__}"
             )
-        unknown = set(mechanism.inputs) - set(MECHANISM_INPUTS)
+        unknown = set(mechanism.inputs) - set(MECHANISM_INPUTS + SOLVER_READS)
         if unknown:
             raise ValueError(
                 f"{type(mechanism).__name__} reads {sorted(unknown)}; a GLIF "
-                f"mechanism reads {MECHANISM_INPUTS}"
+                f"mechanism reads {MECHANISM_INPUTS + SOLVER_READS}"
             )
         names.extend(mechanism.states)
-    own = {*RECORDABLE_STATES, *DEFAULT_RECORD, "segments"}
+    own = {*RECORDABLE_STATES, *DEFAULT_RECORD, "segments", SYNAPTIC_RECORD}
     clashes = sorted({n for n in names if names.count(n) > 1 or n in own})
     if clashes:
         raise ValueError(
@@ -757,12 +820,14 @@ def _across_cut(
     and the last step lands on the resume.
     """
 
+    h = (t_resume - t_event) / n
+
     def given(t):
-        return {mode: jnp.reshape(x, (1,)) for mode, x in inputs_at(t).items()}
+        at = {**inputs_at(t), "dt": h}
+        return {mode: jnp.reshape(x, (1,)) for mode, x in at.items()}
 
     fired = jnp.ones((1,), bool)
     m0 = _mechanism_spiked(mechanisms, layout, fired, states[None], given(t_event))
-    h = (t_resume - t_event) / n
 
     def f(t, m):
         return _mechanism_terms(mechanisms, layout, t, v[None], m, given(t))[1]
@@ -789,18 +854,30 @@ def _cell_axes(tree, n_cells: int):
     )
 
 
-def _drift(p, layout: StateLayout, t, y, current, mechanisms=(), inputs=None):
+def _solver_dt(config) -> float:
+    if isinstance(config.stepsize_controller, diffrax.ConstantStepSize):
+        return float(config.dt_solver)
+    return 0.0
+
+
+def _synaptic_total(layout: StateLayout, y):
+    if layout.channels == 1:
+        return y[..., layout.i_syn]
+    return jnp.sum(y[..., layout.i_syn : layout.i_syn + layout.channels], axis=-1)
+
+
+def _drift(p, layout: StateLayout, t, y, current, mechanisms=(), inputs=None, dt=0.0):
     v = y[..., V]
     asc_1 = y[..., ASC_1]
     asc_2 = y[..., ASC_2]
 
-    total_current = current + asc_1 + asc_2
+    total_current = current + p["bias"] + asc_1 + asc_2
     if layout.coupled:
-        total_current = total_current + y[..., layout.i_syn]
+        total_current = total_current + _synaptic_total(layout, y)
     if mechanisms:
         # on the cell axis even for the one cell of the uncoupled solve
         cells = jnp.reshape(v, (-1,))
-        given = {"current": current, **(inputs or {}), **_cell_reads(p, y)}
+        given = {"current": current, **(inputs or {}), **_cell_reads(p, y), "dt": dt}
         given = _broadcast_inputs(given, v.shape)
         width = sum(layout.mechanisms)
         states = jnp.reshape(y[..., layout.mechanism_start :], (cells.shape[0], width))
@@ -818,8 +895,12 @@ def _drift(p, layout: StateLayout, t, y, current, mechanisms=(), inputs=None):
         -p["asc_decay_rate_1"] * asc_1,  # Eq. (3)
         -p["asc_decay_rate_2"] * asc_2,
     ]
-    if layout.coupled:
+    if layout.coupled and layout.channels == 1:
         columns.append(-y[..., layout.i_syn] / p["tau_syn"])
+    elif layout.coupled:
+        lo, hi = layout.i_syn, layout.i_syn + layout.channels
+        decay = -y[..., lo:hi] / p["tau_syn"]
+        columns.extend(decay[..., c] for c in range(layout.channels))
     if layout.escape:
         columns.append(active * _intensity(p, y))
     if layout.coupled:
@@ -895,7 +976,16 @@ def _solve_cell(
     def drift(t, y, args):
         if not mechanisms:
             return _drift(p, layout, t, y, current.evaluate(t))
-        return _drift(p, layout, t, y, current.evaluate(t), mechanisms, inputs_at(t))
+        return _drift(
+            p,
+            layout,
+            t,
+            y,
+            current.evaluate(t),
+            mechanisms,
+            inputs_at(t),
+            _solver_dt(config),
+        )
 
     def across_cut(t_event, y, t_resume, n):
         def given(t):
@@ -1042,8 +1132,9 @@ def _solve_network(
     diffusion,
     mechanisms=(),
     inputs=None,
+    spike_clamp=None,
 ):
-    n_cells = int(network.shape[0])
+    n_cells = int(network.shape[-1])
     n_spiking = len(spike_cells)
     spike_index = jnp.asarray(spike_cells, dtype=jnp.int32)
     current = diffrax.LinearInterpolation(ts=stim_ts, ys=stim_ys)
@@ -1056,7 +1147,9 @@ def _solve_network(
         if not mechanisms:
             return _drift(p, layout, t, y, current.evaluate(t))
         given = {mode: x.evaluate(t) for mode, x in series.items()}
-        return _drift(p, layout, t, y, current.evaluate(t), mechanisms, given)
+        return _drift(
+            p, layout, t, y, current.evaluate(t), mechanisms, given, _solver_dt(config)
+        )
 
     if layout.escape:
 
@@ -1125,8 +1218,8 @@ def _solve_network(
             asc_2,
         ]
 
-        # w[pre, post], so a post-synaptic cell collects the column of every
-        # cell that just fired.  Weights are synaptic current jumps, in pA.
+        # w[pre, post] (per channel), so a post-synaptic cell collects the column
+        # of every cell that just fired.  Weights are synaptic current jumps, in pA.
         drive = fired.astype(y.dtype)
         for mechanism, (lo, hi) in zip(
             mechanisms, layout.mechanism_columns(), strict=True
@@ -1135,11 +1228,19 @@ def _solve_network(
             if scale is not None:
                 drive = drive * scale
         arriving = drive @ network
-        columns_out.append(y[:, layout.i_syn] + arriving)
+        if network.ndim == 2:
+            columns_out.append(y[:, layout.i_syn] + arriving)
+        else:
+            columns_out.extend(
+                y[:, layout.i_syn + c] + arriving[c] for c in range(layout.channels)
+            )
 
         if layout.escape:
+            # one key per cell and spike, so a reordering elsewhere leaves the draw
+            uniform = jax.vmap(lambda k: jr.uniform(k, (), minval=1e-10))
+            u = jnp.ones(n_cells).at[spike_index].set(uniform(key[:n_spiking]))
             columns_out.append(
-                jnp.where(fired, _draw_survival(p, key, (n_cells,)), y[:, layout.s])
+                jnp.where(fired, jnp.log(u) - p["alpha"], y[:, layout.s])
             )
 
         t_ref_end = jnp.where(
@@ -1155,12 +1256,53 @@ def _solve_network(
             "current": current.evaluate(t_event),
             **{mode: x.evaluate(t_event) for mode, x in series.items()},
             **_cell_reads(p, y),
+            "dt": _solver_dt(config),
         }
         before = _broadcast_inputs(before, (n_cells,))
         carried = _mechanism_spiked(mechanisms, layout, fired, states, before)
         return t_event, jnp.concatenate(
             [jnp.stack(columns_out, axis=-1), carried], axis=-1
         )
+
+    if spike_clamp is not None:
+        if not (
+            layout.escape and config.vectorized_events and not diffusion and not columns
+        ):
+            raise ValueError(
+                "partial spike forcing needs a vectorised escape network with spike-only recording"
+            )
+        local, begin, end, schedule = spike_clamp
+
+        natural_drift, natural_condition, natural_transition = (
+            drift,
+            cond_fn,
+            transition,
+        )
+        y0 = jnp.pad(y0, ((0, 0), (0, 1)))
+
+        def active(t):
+            return local & (t >= begin) & (t < end)
+
+        def drift(t, y, args):
+            dy = natural_drift(t, y[:, :-1], args)
+            dy = dy.at[:, layout.s].set(jnp.where(active(t), 0, dy[:, layout.s]))
+            return jnp.pad(dy, ((0, 0), (0, 1)))
+
+        def cond_fn(t, y, args, **kwargs):
+            values = natural_condition(t, y[:, :-1], args)
+            next_t = schedule[jnp.arange(n_cells), y[:, -1].astype(jnp.int32)]
+            return values.at[:n_spiking].set(
+                jnp.where(
+                    active(t)[spike_index],
+                    (t - next_t)[spike_index],
+                    values[:n_spiking],
+                )
+            )
+
+        def transition(t, y, args, mask, key):
+            resume, post = natural_transition(t, y[:, :-1], args, mask, key)
+            cursor = y[:, -1] + (active(t) & widen(mask[:n_spiking]))
+            return resume, jnp.column_stack((post, cursor))
 
     extra_terms = None
     if diffusion:
@@ -1179,7 +1321,8 @@ def _solve_network(
         t1=t1,
         dt=dt,
         extra_terms=extra_terms,
-        key=key,
+        key=key if layout.escape else None,
+        keys_per_source=True,
         config=config,
         trace=trace,
     )
@@ -1201,7 +1344,7 @@ def _solve_network(
     return (
         ys,
         spike_times,
-        solution.y1,
+        solution.y1[:, : layout.size],
         cells | solution.saturated,
         cells | solution.solver_ok,
     )
@@ -1227,10 +1370,13 @@ class GlifNeurons(eqx.Module):
     sigma: Any
     tau_s: Any
     alpha: Any
+    lambda0: Any
     sigma_v: Any
     tau_syn: Any
+    bias: Any
 
-    network: Any  # (cells, cells) signed weights in pA, or None when unconnected
+    # (cells, cells) or (channels, cells, cells) signed weights in pA, None unconnected
+    network: Any
     mechanisms: tuple
 
     n_cells: int = eqx.field(static=True)
@@ -1269,27 +1415,33 @@ class GlifNeurons(eqx.Module):
         values = apply_level(values, level)
 
         n_cells = int(n_cells)
+        channels = 1
+        if network is not None:
+            shape = tuple(jnp.shape(network))
+            if shape[-2:] != (n_cells, n_cells) or len(shape) not in (2, 3):
+                raise ValueError(
+                    f"expected a ({n_cells}, {n_cells}) connectivity matrix or a "
+                    f"(channels, {n_cells}, {n_cells}) stack, got {shape}"
+                )
+            if len(shape) == 3 and shape[0] == 1:
+                network = network[0]  # one channel is the plain network
+            elif len(shape) == 3:
+                channels = shape[0]
+
         for name in ALL_PARAM_NAMES:
-            setattr(
-                self,
-                name,
-                jnp.broadcast_to(
-                    jnp.asarray(values[name], dtype=jnp.result_type(float)), (n_cells,)
-                ),
-            )
+            value = jnp.asarray(values[name], dtype=jnp.result_type(float))
+            if name == "tau_syn" and channels > 1:
+                value = _per_channel(value, n_cells, channels)  # (cells, channels)
+            else:
+                value = jnp.broadcast_to(value, (n_cells,))
+            setattr(self, name, value)
 
         if network is not None:
-            network = np.asarray(network)
-            if network.shape != (n_cells, n_cells):
-                raise ValueError(
-                    f"expected a ({n_cells}, {n_cells}) connectivity matrix, "
-                    f"got {tuple(network.shape)}"
-                )
-            network = (
-                jnp.asarray(network, dtype=jnp.result_type(float))
-                if network.any()
-                else None
-            )
+            # a traced matrix cannot be inspected, so it always counts as coupled
+            if not is_traced(network) and not np.asarray(network).any():
+                network = None
+            else:
+                network = jnp.asarray(network, dtype=jnp.result_type(float))
         self.network = network
 
         read_out_neurons = tuple(int(n) for n in (read_out_neurons or ()))
@@ -1316,6 +1468,7 @@ class GlifNeurons(eqx.Module):
             network is not None,
             mechanism == "escape",
             mechanisms=tuple(len(m.states) for m in mechanisms),
+            channels=channels,
         )
         self.diffusion = bool(diffusion)
         self.config = config if config is not None else SolverConfig()
@@ -1341,11 +1494,14 @@ class GlifNeurons(eqx.Module):
 
     @property
     def state_columns(self) -> dict[str, int]:
-        """The column of each mechanism state, by name"""
+        """The column of each mechanism state, by name, without forced spikes"""
+        return self._state_columns(self.layout)
+
+    def _state_columns(self, layout: StateLayout) -> dict[str, int]:
         return dict(
             zip(
                 (name for m in self.mechanisms for name in m.states),
-                range(self.layout.mechanism_start, self.layout.size),
+                range(layout.mechanism_start, layout.size),
                 strict=True,
             )
         )
@@ -1379,7 +1535,7 @@ class GlifNeurons(eqx.Module):
         zeros = jnp.zeros_like(self.E_L)
         columns = [self.E_L, zeros, zeros, zeros, zeros]
         if layout.coupled:
-            columns.append(zeros)
+            columns.extend([zeros] * layout.channels)
         if layout.escape:
             shape = (num_samples, self.n_cells)
             draw = _draw_survival(self.params(), _fallback_key(key), shape)
@@ -1491,7 +1647,7 @@ class GlifNeurons(eqx.Module):
         if num_samples < 1:
             raise ValueError(f"num_samples must be positive, got {num_samples}")
 
-        named = self.state_columns
+        named = self._state_columns(layout)
         if record is None:
             columns, want_threshold = ALL_COLUMNS + tuple(named.values()), True
         else:
@@ -1500,6 +1656,13 @@ class GlifNeurons(eqx.Module):
             if named:
                 chosen = {named[name] for name in record if name in named}
                 columns = tuple(sorted({*columns, *chosen}))
+            if SYNAPTIC_RECORD in record:
+                if not layout.coupled:
+                    raise ValueError(
+                        f"{SYNAPTIC_RECORD!r} is a network's synaptic current; "
+                        "an unconnected GLIF has none"
+                    )
+                columns = tuple(sorted({*columns, *layout.i_syn_columns}))
 
         want_segments = bool(record) and "segments" in record
 
@@ -1649,6 +1812,8 @@ class GlifNeurons(eqx.Module):
             segment_ts=segment_ts,
             segment_ys=segment_ys,
             columns=columns,
+            state_columns=tuple(named.items()),
+            synaptic_columns=layout.i_syn_columns,
         )
 
     def _as_series(self, value, what: str):
@@ -1741,9 +1906,11 @@ class GlifNeurons(eqx.Module):
             for name, attribute in _STATE_ATTRIBUTES.items()
             if name in record
         }
-        for name, column in module.state_columns.items():
+        for name, _ in solution.state_columns:
             if name in record:
-                states[name] = (ids, solution.column(column))
+                states[name] = (ids, solution.state(name))
+        if SYNAPTIC_RECORD in record:
+            states[SYNAPTIC_RECORD] = (ids, solution.i_syn)
 
         if "spikes" not in record:
             return None, None, ids, voltage, None, None, solution.yT, states
@@ -1851,6 +2018,8 @@ class GLIF(Model):
         current_scale: float = 1e3,
         read_out_neurons: Sequence[int] | None = None,
         diffusion: bool = False,
+        network=None,
+        mechanisms: Sequence[GlifMechanism] = (),
     ):
         self.level = _check_level(level)
         self.mechanism = _check_mechanism(mechanism)
@@ -1863,6 +2032,8 @@ class GLIF(Model):
             else tuple(int(n) for n in read_out_neurons)
         )
         self.diffusion = bool(diffusion)
+        self.network = network
+        self.mechanisms = tuple(mechanisms)
 
     @classmethod
     def from_neuron_config(cls, neuron_config: Mapping, **kwargs) -> GLIF:
@@ -1885,7 +2056,8 @@ class GLIF(Model):
         return f"GLIF(level={self.level}, mechanism={self.mechanism!r})"
 
     def recordable_states(self) -> tuple[str, ...]:
-        return RECORDABLE_STATES
+        extra = tuple(s for m in self.mechanisms for s in m.states)
+        return tuple(dict.fromkeys((*RECORDABLE_STATES, *extra)))
 
     def prepare_stimulus(self, stimulus):
         if stimulus.input_mode not in MECHANISM_INPUTS:
@@ -1903,11 +2075,20 @@ class GLIF(Model):
         )
 
     def diffrax_module(self, env, key=None) -> GlifNeurons:
-        weights = getattr(env, "_weights", None) or None
-
         gids = np.asarray(env.simulated_gids(everywhere=True))
-        network = np.asarray(env.system.connectivity_matrix(weights=weights, gids=gids))
+        weights = getattr(env, "_weights", None)
+        if self.network is not None:
+            network = self.network
+        elif weights is not None and not isinstance(weights, Mapping):
+            network = weights
+        else:
+            network = np.asarray(
+                env.system.connectivity_matrix(weights=weights or None, gids=gids)
+            )
 
+        coupled = network is not None and (
+            is_traced(network) or bool(np.asarray(network).any())
+        )
         return GlifNeurons(
             len(gids),
             self.params,
@@ -1916,9 +2097,9 @@ class GLIF(Model):
             config=self.config,
             current_scale=self.current_scale,
             network=network,
-            read_out_neurons=self.read_out_neurons if network.any() else None,
+            read_out_neurons=self.read_out_neurons if coupled else None,
             diffusion=self.diffusion,
-            mechanisms=tuple(self.diffrax_mechanisms(env)),
+            mechanisms=(*self.mechanisms, *self.diffrax_mechanisms(env)),
         )
 
     def diffrax_default_noise(self, system: str):
@@ -1936,6 +2117,7 @@ class GLIF(Model):
             "g_L": b2.nS,
             "asc_amp_1": b2.pA,
             "asc_amp_2": b2.pA,
+            "bias": b2.pA,
         }
 
     def brian2_population_group(
@@ -1963,7 +2145,7 @@ class GLIF(Model):
         group = b2.NeuronGroup(
             n,
             """
-            dv/dt = (-(v - E_L) + (I + I_noise + asc_1 + asc_2
+            dv/dt = (-(v - E_L) + (I + I_noise + bias + asc_1 + asc_2
                                    + stim_i(t, stim_index))/g_L
                      + stim_v(t, stim_index))/tau_m : volt (unless refractory)
             dtheta_s/dt = -theta_decay_rate*theta_s : volt
@@ -1993,6 +2175,7 @@ class GLIF(Model):
             a_v : Hz
             b_v : Hz
             asc_r : 1
+            bias : amp
             """,
             threshold="v > V_threshold_base + theta_s + theta_v",
             # The jumps belong at the *end* of the spike cut, undecayed -- Allen's
@@ -2027,6 +2210,7 @@ class GLIF(Model):
             "a_v": 1 / b2.ms,
             "b_v": 1 / b2.ms,
             "asc_r": 1,
+            "bias": b2.pA,
         }
         for name, unit in units.items():
             setattr(group, name, _for_population(params[name], n, offset, rows) * unit)

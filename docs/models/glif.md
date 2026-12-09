@@ -52,6 +52,28 @@ Weights must be set before `init()` on the diffrax backend since the connectivit
 env = Env(predefined("S1")), model=GLIF()).set_weights({"EXC_EXC": 400.0}).init()
 ```
 
+Each cell carries a synaptic current `i_syn` that decays with `tau_syn` and jumps by `w[pre, post]` at every presynaptic spike, scaled by any mechanism's `presynaptic()` output (e.g. a depression resource).
+
+### Synaptic channels
+
+Synapses at several timescales, e.g. fast AMPA, NMDA and GABA_B, are a stack of weight matrices, one channel each, with a `tau_syn` per channel:
+
+```python
+from livn.models.glif import GlifNeurons
+
+network = np.stack([w_fast, w_nmda, w_gaba_b])     # (channels, cells, cells)
+neurons = GlifNeurons(n, {"tau_syn": [10.0, 200.0, 600.0]}, network=network)
+
+solution = neurons.solve(current, 0.0, 1000.0, 0.1, record={"spikes", "i_syn"})
+solution.i_syn                                      # (cells, T, channels)
+```
+
+- Each channel is its own state column per cell, jumping by `w_c[pre, post]` and decaying with its `tau_c` with the cell driven by their sum. A shared `W` with a per-channel split by presynaptic sign is the stack `w_c = W⁺ q_c⁺ + W⁻ q_c⁻`.
+- `tau_syn` broadcasts from the trailing axis to `(cells, channels)` so `(channels,)` is one decay per channel, `(cells, channels)` one per cell and channel.
+- A `(cells, cells)` matrix, or a stack of one, is the single-channel network, with the same state layout and bit-identical results.
+- The channels sit at `layout.i_syn_columns` of the state, so `y0` and `yT` carry all of them. Synaptic currents keep decaying through a cell's refractory period.
+- Channels add state columns, not event conditions, so they do not slow root finding.
+
 A network is one event-driven solve that integrates between events and restarts at every spike and every end of a refractory period, anywhere in the network:
 
 ```python
@@ -163,7 +185,7 @@ run = env.run(100.0, Stimulus.from_current(current) + Stimulus.from_irradiance(l
 | member | | |
 |---|---|---|
 | `states` | static field (`eqx.field(static=True, kw_only=True)`) | names of its state columns; also what [`env.record()`](/guide/concepts/env#recording) takes once the model lists them in `recordable_states()` |
-| `inputs` | static field | what it reads: the stimulus modes `irradiance`, `conductance`, `current_density`, or `current` (the injected current in pA), and the cell's own threshold state `theta_s`, `theta_v` or `threshold` |
+| `inputs` | static field | what it reads: the stimulus modes `irradiance`, `conductance`, `current_density`, or `current` (the injected current in pA), the cell's own threshold state `theta_s`, `theta_v` or `threshold`, and `dt`, the step its states are integrated with (0 under an adaptive controller), for a stiff mechanism to take its fast transitions exactly |
 | `initial(n_cells)` | optional | `[cells, len(states)]` at t0; zeros by default |
 | `drift(t, v, states, inputs)` | required | `(current [cells] in pA, d states / dt [cells, len(states)])` between events; `inputs` is `{mode: [cells]}` at `t` |
 | `on_spike(fired, states[, inputs])` | optional | the states after the cells in `fired [cells]` spiked; only fired rows are kept. If it takes `inputs`, they are read just before the spike |
@@ -194,3 +216,5 @@ class OptoGLIF(GLIF):
         return (ChR2H134R(g_nS=jnp.asarray(np.where(exc, 40.0, 0.0)), celsius=34.0),)
 ```
 
+
+Its two light-driven transitions (C1 → O1, C2 → O2) move over each fixed solver step what an exact decay would (Rush–Larsen), so bright light cannot destabilise the explicit step: their rates grow with irradiance, and with the plain rates the occupancies diverged above about 2 / (0.19 `dt_solver`) mW/mm² between spikes and about 140 mW/mm² in a 7 ms refractory cut.

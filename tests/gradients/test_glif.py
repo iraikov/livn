@@ -73,7 +73,8 @@ def test_a_level_only_zeroes_parameters(level):
         else:
             np.testing.assert_allclose(value, DEFAULT_PARAMS[name], err_msg=name)
 
-    assert set(trainable_param_names(level)) == set(PARAM_NAMES) - set(
+    np.testing.assert_array_equal(neurons.bias, np.zeros(2))
+    assert set(trainable_param_names(level)) == (set(PARAM_NAMES) | {"bias"}) - set(
         LEVEL_ZEROED[level]
     )
 
@@ -472,6 +473,85 @@ def test_samples_are_independent_realisations_of_the_same_run():
 
     single = module.solve(stimulus, 0.0, duration, dt, key=jr.PRNGKey(0))
     assert single.v.shape == (2, round(duration / dt) + 1)
+
+
+def _twins(connectivity, read_out=()):
+    module = GlifNeurons(
+        len(connectivity),
+        {"sigma": 2.0},
+        mechanism="escape",
+        network=jnp.asarray(connectivity, dtype=jnp.float32),
+        read_out_neurons=read_out,
+        config=SolverConfig(max_rate_per_ms=1.0),
+    )
+    y0 = module.initial_state(jr.PRNGKey(5))
+    return module, y0.at[1, module.layout.s].set(y0[0, module.layout.s])
+
+
+def _ahead(module, y0, delta, duration, dt, num_samples=1):
+    nudged = eqx.tree_at(lambda m: m.E_L, module, module.E_L.at[0].add(delta))
+    stimulus = 0.9 * _driven(module, amplitude=1.0, duration=duration, dt=dt)
+    return nudged.solve(
+        stimulus,
+        0.0,
+        duration,
+        dt,
+        y0=y0,
+        key=jr.PRNGKey(0),
+        num_samples=num_samples,
+        record={"spikes"},
+    ).spike_times
+
+
+def _swapped(early, late):
+    first_early, first_late = early.min(axis=-1), late.min(axis=-1)
+    return first_early[0] < first_early[1] and first_late[0] > first_late[1]
+
+
+def _assert_continuous(a, b, atol):
+    for row_a, row_b in zip(a, b, strict=True):
+        row_a, row_b = row_a[np.isfinite(row_a)], row_b[np.isfinite(row_b)]
+        assert len(row_a) > 0 and len(row_a) == len(row_b)
+        np.testing.assert_allclose(row_a, row_b, atol=atol)
+
+
+def test_a_cells_draws_do_not_depend_on_the_order_of_other_cells_events():
+    connectivity = np.zeros((3, 3), dtype=np.float32)
+    connectivity[:2, 2] = 400.0
+    module, y0 = _twins(connectivity, read_out=(2,))
+    duration, dt = 300.0, 0.1
+
+    early = np.asarray(_ahead(module, y0, 1e-4, duration, dt))
+    late = np.asarray(_ahead(module, y0, -1e-4, duration, dt))
+
+    assert _swapped(early, late)
+    # the same draws: cell 1 moves only by the restarted solver grid
+    _assert_continuous(early[1:2], late[1:2], atol=1e-3)
+    _assert_continuous(early[:1], late[:1], atol=0.05)
+
+
+@pytest.mark.parametrize("num_samples", [1, 2])
+def test_spike_times_stay_continuous_through_an_event_order_swap(num_samples):
+    module, y0 = _twins(np.array([[0.0, 20.0], [20.0, 0.0]]))
+    duration, dt = 300.0, 0.1
+    deltas = jnp.asarray([1e-4, -1e-4])
+
+    looped = [
+        np.asarray(_ahead(module, y0, d, duration, dt, num_samples)) for d in deltas
+    ]
+    mapped = np.asarray(
+        jax.vmap(lambda d: _ahead(module, y0, d, duration, dt, num_samples))(deltas)
+    )
+
+    for early, late in (looped, mapped):
+        samples = (
+            early.reshape(-1, 2, early.shape[-1]),
+            late.reshape(-1, 2, late.shape[-1]),
+        )
+        for a, b in zip(*samples, strict=True):
+            assert _swapped(a, b)
+            # a reshuffled draw moves later spikes by milliseconds
+            _assert_continuous(a, b, atol=0.05)
 
 
 def test_a_batched_run_keeps_its_sample_axis():
@@ -911,7 +991,8 @@ def test_a_level_preset_reaches_the_env():
 
     for name in LEVEL_ZEROED[1]:
         np.testing.assert_array_equal(params[name], np.zeros(2))
-    assert set(GLIF(level=1).trainable_params()) == set(PARAM_NAMES) - set(
+    np.testing.assert_array_equal(params["bias"], np.zeros(2))
+    assert set(GLIF(level=1).trainable_params()) == (set(PARAM_NAMES) | {"bias"}) - set(
         LEVEL_ZEROED[1]
     )
 
@@ -1155,3 +1236,93 @@ def test_a_forced_run_is_differentiable_and_batched_over_cells():
     sol = neurons.solve(stimulus, 0.0, duration, dt, forced_spikes=told)
     counts = np.isfinite(np.asarray(sol.spike_times)).sum(axis=-1)
     np.testing.assert_array_equal(counts, [2, 1])
+
+
+def test_bias_matches_constant_current_and_is_differentiable():
+    duration, dt = 30.0, 0.1
+    bias = jnp.array([25.0, -15.0])
+    with_bias = GlifNeurons(2, {"bias": bias}, level=4)
+    without_bias = GlifNeurons(2, level=4)
+
+    # current_scale defaults to 1e3 (nA -> pA), so bias / 1e3 nA matches bias (pA)
+    const_nA = jnp.broadcast_to(bias / 1e3, (round(duration / dt) + 1, 2))
+    sol_bias = with_bias.solve(None, 0.0, duration, dt)
+    sol_curr = without_bias.solve(const_nA, 0.0, duration, dt)
+    np.testing.assert_allclose(
+        np.asarray(sol_bias.v), np.asarray(sol_curr.v), rtol=1e-6, atol=1e-6
+    )
+
+    def end_voltage(b):
+        m = eqx.tree_at(lambda x: x.bias, with_bias, b)
+        return jnp.sum(m.solve(None, 0.0, duration, dt).v[:, -1])
+
+    grad = jax.grad(end_voltage)(bias)
+    assert grad.shape == (2,)
+    assert np.all(np.isfinite(np.asarray(grad)))
+    assert np.all(np.asarray(grad) > 0.0)
+
+
+@_env
+def test_env_run_exposes_state_for_continuation_and_network_override():
+    from livn.env import Env
+    from livn.io import PatternedLight
+    from livn.models.opsins.glif import ChR2H134R
+    from livn.system import Monolayer
+
+    system = Monolayer(
+        total_cells=4,
+        area_kwargs={"x_range": (0.0, 200.0), "y_range": (0.0, 200.0)},
+        connectivity={"sigma": 40.0, "mean_degree": {"default": 0.0}},
+        seed=7,
+    )
+    W = np.array(
+        [
+            [0.0, 40.0, 0.0, 0.0],
+            [0.0, 0.0, 30.0, 0.0],
+            [0.0, 0.0, 0.0, 20.0],
+            [10.0, 0.0, 0.0, 0.0],
+        ]
+    )
+    spots = np.array([[0, 0.0, 0.0, 50.0], [1, 100.0, 0.0, 50.0]])
+    G = jnp.array([[2.0, 0.5, 0.0, 0.0], [0.0, 0.5, 2.0, 1.0]])
+    io = PatternedLight(spots, gain=G)
+
+    env = Env(
+        system,
+        model=GLIF(
+            level=4,
+            mechanism="hard",
+            params={"bias": np.array([15.0, 5.0, 0.0, -5.0])},
+            network=W,
+            mechanisms=(ChR2H134R(0.5),),
+        ),
+        io=io,
+    ).init()
+    env = env.record_voltage().record_spikes()
+
+    np.testing.assert_allclose(np.asarray(env.module.network), W)
+
+    # Continuation via run.state matches one continuous run
+    dt = 0.5
+    r_full = env.run(20.0, dt=dt)
+    r1 = env.run(10.0, dt=dt)
+    assert r1.state is not None
+    r2 = env.run(10.0, t0=10.0, dt=dt, y0=r1.state)
+    np.testing.assert_allclose(
+        np.asarray(r2.voltage[:, -1]),
+        np.asarray(r_full.voltage[:, -1]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Differentiating through PatternedLight(..., gain=G) as a pytree
+    coords = env.stimulus_coordinates()
+    cmds = jnp.ones((5, 2))
+
+    def stim_sum(gain):
+        dev = PatternedLight(spots, gain=gain)
+        return jnp.sum(dev.cell_stimulus(coords, cmds, dt=1.0).to_array(4.0, 1.0))
+
+    g_grad = jax.grad(stim_sum)(G)
+    assert g_grad.shape == G.shape
+    np.testing.assert_allclose(np.asarray(g_grad), 5.0)

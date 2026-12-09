@@ -8,7 +8,7 @@ import numpy as _np
 from livn.backend import backend
 from livn.io.base import IO, _check_stimulus_size, coupled_sections
 from livn.io.medium import GaussianBlur, Medium
-from livn.utils import import_instance
+from livn.utils import import_instance, is_traced
 
 if TYPE_CHECKING:
     from livn.types import Array, Float, Int
@@ -54,11 +54,15 @@ class _Light(IO):
             autobatch = True
             channel_inputs = channel_inputs[np.newaxis, ...]
 
-        if self._cell_induction is None:
-            self._cell_induction = self.cell_induction(neuron_coordinates)
+        if self._cell_induction is not None:
+            induction = self._cell_induction
+        else:
+            induction = self.cell_induction(neuron_coordinates)
+            if not is_traced(induction) and getattr(self, "gain", None) is None:
+                self._cell_induction = induction
 
         gids, sections, keep = coupled_sections(
-            neuron_coordinates, self._cell_induction, dense=True
+            neuron_coordinates, induction, dense=True
         )
         _check_stimulus_size(
             int(channel_inputs.shape[-2]),
@@ -66,9 +70,7 @@ class _Light(IO):
             np.promote_types(channel_inputs.dtype, np.float32).itemsize,
             n_reached=len(keep),
         )
-        irradiance = np.einsum(
-            "...tf,fg->...tg", channel_inputs, self._cell_induction[:, keep]
-        )
+        irradiance = np.einsum("...tf,fg->...tg", channel_inputs, induction[:, keep])
 
         if autobatch:
             irradiance = irradiance[0]
@@ -159,6 +161,26 @@ class LightArray(_Light):
         )
 
 
+def _validate_power_curve(
+    power_curve: Sequence[Sequence[float]],
+) -> tuple[tuple[float, float], ...]:
+    arr = _np.asarray(power_curve, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 2:
+        raise ValueError(
+            "power_curve must be a sequence of at least two (level, irradiance) pairs"
+        )
+    if not _np.all(_np.isfinite(arr)):
+        raise ValueError("power_curve values must be finite")
+    levels, irradiances = arr[:, 0], arr[:, 1]
+    if levels[0] < 0.0 or levels[-1] > 1.0 or not _np.all(_np.diff(levels) > 0.0):
+        raise ValueError("power_curve levels must be strictly increasing within [0, 1]")
+    if _np.any(irradiances < 0.0) or not _np.all(_np.diff(irradiances) >= 0.0):
+        raise ValueError(
+            "power_curve irradiances must be non-negative and non-decreasing"
+        )
+    return tuple((float(x), float(y)) for x, y in arr)
+
+
 class PatternedLight(_Light):
     """Spots of light projected onto a monolayer."""
 
@@ -168,10 +190,12 @@ class PatternedLight(_Light):
     def __init__(
         self,
         spots: Float[Array, "n_spots ixyr=4"],
-        irradiance: float = 1.0,
+        irradiance: float | None = None,
         wavelength: float = 470.0,
         medium=None,
         labels: Sequence[str] | None = None,
+        power_curve: Sequence[Sequence[float]] | None = None,
+        gain: Float[Array, "n_spots n_coords"] | None = None,
     ):
         spots = _np.asarray(spots, dtype=float).reshape(-1, 4)
         if _np.any(spots[:, 3] <= 0.0):
@@ -180,8 +204,32 @@ class PatternedLight(_Light):
             raise ValueError("every spot needs its own id")
         if labels is not None and len(labels) != len(spots):
             raise ValueError(f"{len(labels)} labels for {len(spots)} spots")
+        if gain is not None:
+            gain = np.asarray(gain, dtype=np.result_type(float))
+            if gain.ndim != 2 or gain.shape[0] != len(spots):
+                raise ValueError(
+                    f"gain must have shape ({len(spots)}, n_coords), got {gain.shape}"
+                )
         self.spots = np.array(spots)
-        self.irradiance = float(irradiance)
+        self.gain = gain
+        self.power_curve = (
+            None if power_curve is None else _validate_power_curve(power_curve)
+        )
+        if irradiance is None:
+            self.irradiance = (
+                1.0 if self.power_curve is None else self.power_curve[-1][1]
+            )
+        elif np.asarray(irradiance).ndim == 0:
+            self.irradiance = (
+                float(irradiance) if not is_traced(irradiance) else irradiance
+            )
+        else:
+            irr = np.asarray(irradiance, dtype=np.result_type(float))
+            if irr.ndim != 1 or len(irr) != len(spots):
+                raise ValueError(
+                    f"irradiance must be scalar or shape ({len(spots)},), got {irr.shape}"
+                )
+            self.irradiance = irr
         self.wavelength = float(wavelength)
         self.labels = None if labels is None else [str(label) for label in labels]
         self.medium = (
@@ -234,13 +282,49 @@ class PatternedLight(_Light):
         return cls(spots, **kwargs)
 
     def serialize(self) -> dict:
-        return {
+        out = {
             "spots": _np.asarray(self.spots).tolist(),
-            "irradiance": self.irradiance,
+            "irradiance": (
+                float(self.irradiance)
+                if np.ndim(self.irradiance) == 0
+                else _np.asarray(self.irradiance).tolist()
+            ),
             "wavelength": self.wavelength,
             "medium": self.medium.serialize(),
             "labels": self.labels,
         }
+        if self.power_curve is not None:
+            out["power_curve"] = [list(p) for p in self.power_curve]
+        if self.gain is not None:
+            out["gain"] = _np.asarray(self.gain).tolist()
+        return out
+
+    def command_irradiance(self, levels):
+        """Spot irradiance (mW/mm^2) for normalized command levels in [0, 1]."""
+        levels = np.asarray(levels, dtype=np.result_type(float))
+        if self.power_curve is None:
+            return levels * self.irradiance
+        xs = np.asarray([p[0] for p in self.power_curve], dtype=levels.dtype)
+        ys = np.asarray([p[1] for p in self.power_curve], dtype=levels.dtype)
+        return np.interp(np.clip(levels, 0.0, 1.0), xs, ys)
+
+    def cell_stimulus(
+        self,
+        neuron_coordinates: Float[Array, "n_coords ixyz=4"],
+        channel_inputs: Float[Array, "batch timestep n_channels"],
+        dt: float = 0.1,
+    ):
+        if self.power_curve is not None:
+            scale = (
+                self.power_curve[-1][1]
+                if np.ndim(self.irradiance) > 0
+                else self.irradiance
+            )
+            if scale > 0.0:
+                channel_inputs = self.command_irradiance(channel_inputs) / scale
+            else:
+                channel_inputs = np.zeros_like(channel_inputs)
+        return super().cell_stimulus(neuron_coordinates, channel_inputs, dt=dt)
 
     @property
     def num_channels(self) -> int:
@@ -257,12 +341,25 @@ class PatternedLight(_Light):
     def _irradiance_at(self, xy):
         spot_xy = self.spots[:, 1:3]
         offsets = np.asarray(xy)[np.newaxis, :, :] - spot_xy[:, np.newaxis, :]
-        return self.irradiance * self.optical.spot_gain(offsets, self.spots[:, 3])
+        irr = (
+            self.irradiance[:, None]
+            if np.ndim(self.irradiance) == 1
+            else self.irradiance
+        )
+        return irr * self.optical.spot_gain(offsets, self.spots[:, 3])
 
     def cell_induction(
         self, neuron_coordinates: Float[Array, "n_coords ixyz=4"]
     ) -> Float[Array, "n_spots n_coords"]:
         """Irradiance (mW/mm^2) at each coordinate row per unit command, per spot."""
+        if self.gain is not None:
+            n_coords = len(_np.asarray(neuron_coordinates))
+            if self.gain.shape[1] != n_coords:
+                raise ValueError(
+                    f"gain has {self.gain.shape[1]} coordinate columns, "
+                    f"got {n_coords} neuron coordinates"
+                )
+            return self.gain
         return self._irradiance_at(np.asarray(neuron_coordinates)[:, 1:3])
 
     def electrode_irradiance(
@@ -283,15 +380,35 @@ def _is_int(text: str) -> bool:
 if _USES_JAX:
 
     def _light_flatten(device):
-        aux = {k: v for k, v in device.__dict__.items() if k != "medium"}
-        return (device.medium,), (type(device), aux)
+        has_gain = "gain" in device.__dict__
+        has_irr = "irradiance" in device.__dict__
+        aux = {
+            k: v
+            for k, v in device.__dict__.items()
+            if k not in ("medium", "gain", "irradiance", "_cell_induction")
+        }
+        return (
+            device.medium,
+            device.__dict__.get("gain"),
+            device.__dict__.get("irradiance"),
+        ), (
+            type(device),
+            aux,
+            has_gain,
+            has_irr,
+        )
 
     def _light_unflatten(aux, children):
-        cls, fields = aux
-        (medium,) = children
+        cls, fields, has_gain, has_irr = aux
+        medium, gain, irradiance = children
         device = cls.__new__(cls)
         device.__dict__.update(fields)
+        device._cell_induction = None
         device.medium = medium
+        if has_gain:
+            device.gain = gain
+        if has_irr:
+            device.irradiance = irradiance
         return device
 
     for _cls in (LightArray, PatternedLight):

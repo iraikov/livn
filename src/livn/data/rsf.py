@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import math
@@ -7,21 +8,22 @@ import os
 import re
 import uuid
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
 from livn.data import Missing
+from livn.run import Events
 from livn.utils import P
 
 if TYPE_CHECKING:
     from livn.io import IO
     from livn.policy import Policy
-    from livn.run import Events, Run, Series
+    from livn.run import Run, Series
     from livn.types import Env
 
 RSF = "rsf"
@@ -93,6 +95,8 @@ PROGRAM_KEYS = (
     "origin",
     "members",
     "started_at",
+    "labels",
+    "event_labels",
 )
 RECORD_MEMBERS = (
     "started_at",
@@ -105,11 +109,13 @@ RECORD_MEMBERS = (
     "origin",
     "planned",
     "index",
+    "labels",
+    "event_labels",
 )
 CHANNEL_SOURCES = {"light": "livn PatternedLight", "electrode": "livn MEA"}
 
 EPOCH = "epoch"
-EPOCH_KINDS = ("protocol", "block", "baseline", "spontaneous", "spot_mapping")
+EPOCH_KINDS = ("protocol", "block", "baseline", "spontaneous", "spot_mapping", "trial")
 EPOCH_KEYS = (
     "key",
     "item",
@@ -123,6 +129,7 @@ EPOCH_KEYS = (
     "programs",
     "origin",
     "author",
+    "labels",
 )
 NOTE_KEYS = ("text", "frame", "author", "at", "item")
 PREP_KEYS = ("id", "label", "kind", "species", "age", "expression", "models")
@@ -141,10 +148,66 @@ OPSIN_CONDUCTANCES = {
 PRODUCER_NAME = re.compile(r"[a-z0-9_-]+")
 DOCUMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json")
 HEX_ITEM = re.compile(r"[0-9a-f]{32}")
+STORE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+SORTINGS = "sortings"
+SAMPLES = "traces.zarr/traces_seg0"
+OMISSIONS = (
+    "local/omitted.json"  # in traces.zarr/rsf/: what this copy chose not to hold
+)
 
 
 class RSFError(ValueError):
     """A run that cannot be saved as a session."""
+
+
+class Omitted(Missing):
+    """This copy of a session does not hold what was asked for: it omits it to save space
+    (``traces.zarr/rsf/local/omitted.json``), and another copy holds it."""
+
+
+class SamplesMissing(Missing):
+    """Trace chunks of a requested window are not in the store (removed, or not yet written).
+
+    ``ranges`` lists the missing ``(start, stop)`` frames, ``keys`` the chunk keys, and
+    ``elsewhere`` the copy an offload marker names, or ``None``.
+    """
+
+    def __init__(self, message: str, *, ranges=(), keys=(), elsewhere=None):
+        super().__init__(message)
+        self.ranges = list(ranges)
+        self.keys = list(keys)
+        self.elsewhere = elsewhere
+
+
+@runtime_checkable
+class Storage(Protocol):
+    """Storage protocol."""
+
+    def read(self, path: str) -> bytes | Iterable[bytes] | None: ...
+
+    def exists(self, path: str) -> bool: ...
+
+    def list(
+        self, path: str, recursive: bool = True
+    ) -> Sequence[str | tuple[str, int, str | None]]: ...
+
+
+class LocalStorage:
+    """The default :class:`Storage` using the local filesystem."""
+
+    def read(self, path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
+    def exists(self, path: str) -> bool:
+        return os.path.isfile(path)
+
+    def list(self, path: str, recursive: bool = False) -> list[str]:
+        try:
+            return sorted(os.listdir(path))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
 
 
 def _zarr():
@@ -195,6 +258,7 @@ def store(
     stimulus_coupling: Mapping | bool = False,
     ext: Mapping[str, Mapping[str, Any]] | None = None,
     zone: str | bool | None = None,
+    sortings: Mapping[str, Mapping] | None = None,
 ) -> str | None:
     """Write ``run`` as an RSF session directory at ``path``.
 
@@ -246,7 +310,11 @@ def store(
               "seed"}``), by default the policy's;
             - ``members``, ``{"<producer>": {...}}``, other producers' members of the record;
             - ``started_at``, the record's timestamp, by default the session's start plus
-              the program's start.
+              the program's start;
+            - ``labels``, ``{name: value}`` (string, number, boolean or null): what the
+              program was for, e.g. its trial and condition;
+            - ``event_labels``, ``{event: {name: value}}`` for events of its plan, e.g. the
+              role of each pulse of a pair.
 
             Each record states its plan (``planned``), its channels by site ``name`` and
             ``source``, and its delivered rows; a channel is driven by one program at a
@@ -259,10 +327,11 @@ def store(
         notes: ``[{"text", "frame", "author", "at", "item"}]``, each a ``note`` version
         epochs: The session's named spans, ``[{"key" or "item", "frame" or "start" (ms),
             "end_frame" or "end" (ms), "kind", "text", "parent", "programs", "origin",
-            "author"}]``. ``key`` names an epoch within this call and is minted into an
+            "author", "labels"}]``. ``key`` names an epoch within this call and is minted into an
             ``item``; a given ``item`` (32 hex digits) is kept, so one run's epoch can be
             written into several sessions. ``parent`` is a key or an item, ``programs``
-            indices into ``programs`` (``None`` when not said, ``[]`` for none)
+            indices into ``programs`` (``None`` when not said, ``[]`` for none), ``labels``
+            as a program's, inherited by the records the epoch holds
         populations: Write each source's population into ``simulation.json``
         expression: Each source's opsin expression in ``simulation.json``: ``True`` takes
             it from the model's opsin configuration (its conductance, ``0`` in a population
@@ -281,6 +350,12 @@ def store(
             written to ``rsf/ext/<producer>/``
         zone: The IANA zone the session was made in, or ``True`` for the host's when it
             can be told; ``None`` writes none
+        sortings: ``{"<name>": method}``, threshold detectors that are part of the simulated
+            instrument: each ``method`` (an ``extraction.method`` object, e.g. from
+            :func:`livn.io.detection.threshold_method`) runs on the stored rows of
+            ``traces.zarr`` and is written as the channel-space sorting store
+            ``sortings/<name>.zarr``, an original store of the session. To run one on a
+            finished session, see :func:`detect`
 
     Returns:
         The session directory on the root rank, ``None`` elsewhere
@@ -316,6 +391,7 @@ def store(
         stimulus_coupling=stimulus_coupling,
         ext=ext,
         zone=zone,
+        sortings=sortings,
     )
     _write(plan)
     return plan["path"]
@@ -349,6 +425,7 @@ def _prepare(
     stimulus_coupling=False,
     ext=None,
     zone=None,
+    sortings=None,
 ):
     from livn.io.recording import as_composition
 
@@ -449,6 +526,7 @@ def _prepare(
             "withhold dropped every channel; a session needs at least one row"
         )
     traces = _quantize(uv, gain_uV, dtype)
+    detections = _plan_sortings(sortings, traces, gain_uV, fs, row_ids)
 
     if delivered is not None and planned_programs is None:
         delivered = _delivered(io, delivered, dt, n_frames)
@@ -594,6 +672,10 @@ def _prepare(
     if spikes is not None:
         stores.append("spikes")
     stores.extend(truth)
+    sorting_record = {**record, "space": "channel"}
+    for detection in detections:
+        detection["record"] = _sorting_record(sorting_record, detection, "acquisition")
+        _json(detection["record"], f"the record of sortings/{detection['name']}.zarr")
 
     ext = {"simulation.json": run_extras}
     if observe["kind"] == POINT_SOURCE:
@@ -652,6 +734,7 @@ def _prepare(
         "group_attrs": group_attrs,
         "probe": probe,
         "conditions": conditions_table,
+        "sortings": detections,
         "stores": [
             {
                 "path": f"ground_truth/{name}.zarr",
@@ -663,6 +746,14 @@ def _prepare(
         + [
             {"path": f"ground_truth/{name}.zarr", "space": None, "written_by": PRODUCER}
             for name in tables
+        ]
+        + [
+            {
+                "path": f"{SORTINGS}/{d['name']}.zarr",
+                "space": "channel",
+                "written_by": PRODUCER,
+            }
+            for d in detections
         ],
     }
 
@@ -733,6 +824,15 @@ def _write(plan: dict) -> None:
         store = os.path.join(path, "ground_truth", f"{name}.zarr")
         _write_table_store(zarr, store, name, table)
         _minimal_group(store, plan["record"]["recording_id"])
+
+    for detection in plan["sortings"]:
+        store = os.path.join(path, SORTINGS, f"{detection['name']}.zarr")
+        _write_sorting(zarr, store, detection, plan["fs"], mode="w")
+        _minimal_group(
+            store,
+            plan["record"]["recording_id"],
+            extraction=detection["extraction"],
+        )
 
     # traces.zarr, and last its rsf/zarr.json
     store = os.path.join(path, "traces.zarr")
@@ -824,7 +924,10 @@ def _write(plan: dict) -> None:
         _add_note(rsf, "label", plan["label_version"])
     for kind, version in plan["notes"]:
         _add_note(rsf, kind, version)
-    _group_node(rsf, {**plan["group_attrs"], "finished_at": _now()})
+    # the original stores, immutable like finished_at and written with it
+    # the stores made with the session, beside traces.zarr (which carries the list)
+    original = [entry["path"] for entry in plan["stores"]]
+    _group_node(rsf, {**plan["group_attrs"], "stores": original, "finished_at": _now()})
 
 
 def _check_location(path: str) -> None:
@@ -1360,6 +1463,53 @@ def _check_members(members, what: str) -> dict:
     return out
 
 
+LABEL_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+
+
+def _check_labels(labels, what: str) -> dict:
+    """``labels``: a flat mapping of names to a string, number, boolean or null."""
+    if labels is None:
+        return {}
+    if not isinstance(labels, Mapping):
+        raise RSFError(f"{what}'s labels are {{name: value}}, not {labels!r}")
+    out = {}
+    for name, value in labels.items():
+        if not isinstance(name, str) or not LABEL_KEY.fullmatch(name):
+            raise RSFError(f"{what}'s label name {name!r} is not an identifier")
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RSFError(f"{what}'s label {name!r} is not finite")
+        if value is not None and not isinstance(value, str | bool | int | float):
+            raise RSFError(
+                f"{what}'s label {name!r} is a string, number, boolean or null, "
+                f"not {value!r}"
+            )
+        out[name] = value
+    return out
+
+
+def _check_event_labels(event_labels, events, what: str) -> dict:
+    """``event_labels``: ``{event: labels}`` for events of the program's plan, keyed by
+    the event's index as a string."""
+    if event_labels is None:
+        return {}
+    if not isinstance(event_labels, Mapping):
+        raise RSFError(
+            f"{what}'s event_labels are {{event: {{name: value}}}}, not {event_labels!r}"
+        )
+    out = {}
+    for event, labels in event_labels.items():
+        if isinstance(event, str) and event.isdigit():
+            event = int(event)
+        if isinstance(event, bool) or not isinstance(event, int | np.integer):
+            raise RSFError(f"{what}'s event_labels are keyed by event, not {event!r}")
+        if events is not None and int(event) not in events:
+            raise RSFError(f"{what}'s event_labels name event {event}, not in its plan")
+        out[str(int(event))] = _check_labels(labels, f"{what}'s event {event}")
+    return out
+
+
 def _plan_programs(io, programs, dt: float, n_frames: int):
     """Each program's plan and delivered rows, and the delivered input on the frame grid
     over every stimulating channel, in the devices' input units (for the projection)."""
@@ -1501,6 +1651,7 @@ def _plan_programs(io, programs, dt: float, n_frames: int):
             "start_frame": start_frame,
             "origin": origin,
             "members": _check_members(entry.get("members"), what),
+            "labels": _check_labels(entry.get("labels"), what),
             "started_at": started_at,
             "livn": {
                 "channels": [_id_value(ids[c]) for c in columns],
@@ -1517,6 +1668,9 @@ def _plan_programs(io, programs, dt: float, n_frames: int):
             inside = rows < len(full)
             block = series[start_frame:, offsets[index] : offsets[index + 1]]
             block[inside] = full[rows[inside]]
+            plan["event_labels"] = _check_event_labels(
+                entry.get("event_labels"), set(), what
+            )
             plans.append(plan)
             continue
 
@@ -1546,6 +1700,11 @@ def _plan_programs(io, programs, dt: float, n_frames: int):
             ids=record_ids,
             planned=planned,
             delivered=delivered,
+            event_labels=_check_event_labels(
+                entry.get("event_labels"),
+                set(np.asarray(planned["event"]).tolist()),
+                what,
+            ),
         )
         plans.append(plan)
 
@@ -1627,8 +1786,18 @@ def _program_records(plans, masked, started_at: str, dt: float, channel_devices)
             session_start + timedelta(milliseconds=plan["start_frame"] * dt)
         ).astimezone(UTC).isoformat(timespec="microseconds")
         record: dict[str, Any] = {"started_at": stamp}
+        labelled = {
+            k: v
+            for k, v in (
+                ("labels", plan["labels"]),
+                ("event_labels", plan["event_labels"]),
+            )
+            if v
+        }
         if plan["kind"] is None:
-            records.append({**record, PRODUCER: plan["livn"], **plan["members"]})
+            records.append(
+                {**record, PRODUCER: plan["livn"], **plan["members"], **labelled}
+            )
             planned_tables.append(None)
             continue
         channels = [
@@ -1651,6 +1820,7 @@ def _program_records(plans, masked, started_at: str, dt: float, channel_devices)
             record["origin"] = plan["origin"]
         record[PRODUCER] = plan["livn"]
         record.update(plan["members"])
+        record.update(labelled)
         records.append(record)
         planned_tables.append(plan["planned"])
         rows = plan["delivered"]
@@ -1959,6 +2129,7 @@ def _epoch_versions(
             programs = sorted(indices)
         origin = epoch.get("origin")
         origin = None if origin is None else _check_origin(origin, what)
+        labels = _check_labels(epoch.get("labels"), what)
         version = _note_version(item, text, instant, zone)
         version.update(
             author=_note_author(epoch.get("author"), what),
@@ -1969,6 +2140,8 @@ def _epoch_versions(
             programs=programs,
             origin=origin,
         )
+        if labels:
+            version["labels"] = labels
         spans[item] = (what, frame, end)
         out.append(version)
     for version in out:
@@ -2406,6 +2579,253 @@ def _quantize(uv: np.ndarray, gain_uV: float, dtype: str = "int16") -> np.ndarra
     return np.ascontiguousarray(scaled.astype(dtype).T)
 
 
+def _plan_sortings(sortings, traces, gain_uV, fs, row_ids) -> list[dict]:
+    """The threshold sorting stores ``store(sortings=...)`` asks for, run on the stored rows."""
+    if sortings is None:
+        return []
+    if not isinstance(sortings, Mapping):
+        raise RSFError(f"sortings is {{name: method}}, not {sortings!r}")
+    # the rows as a reader of the session gets them (RsfRecording.read), so a detector run
+    # on the finished session finds the same events
+    uv = (np.asarray(traces, dtype=np.float64) * gain_uV).astype(np.float32)
+    out = []
+    for name, method in sortings.items():
+        name = str(name).removesuffix(".zarr")
+        if not STORE_NAME.fullmatch(name):
+            raise RSFError(
+                f"sorting name {name!r} is not a store name (letters, digits, '.', '_' "
+                "and '-', starting with a letter or digit)"
+            )
+        out.append(_run_detector(name, method, [uv], fs, row_ids))
+    return out
+
+
+def _run_detector(
+    name: str, method, blocks: Iterable[np.ndarray], fs: float, row_ids, sigma_uV=None
+) -> dict:
+    """Run a threshold method on consecutive ``blocks`` of ``(frames, rows)`` uV into the
+    members of a channel sorting store."""
+    from livn.io.detection import Detector, MethodError, check_method
+    from livn.utils import canonical_hash
+
+    try:
+        method = check_method(method)
+        detector = Detector(method, fs, len(row_ids), sigma_uV)
+        n_frames = 0
+        for block in blocks:
+            detector.feed(block)
+            n_frames += len(block)
+        found = detector.finish()
+    except (MethodError, TypeError, ValueError) as e:
+        raise RSFError(f"sorting {name!r}: {e}") from e
+    units = np.concatenate(
+        [np.full(len(f), i, dtype=np.int64) for i, f in enumerate(found.frames)]
+        or [np.zeros(0, dtype=np.int64)]
+    )
+    frames = np.concatenate(found.frames or [np.zeros(0, dtype=np.int64)])
+    order = np.lexsort((units, frames))
+    return {
+        "name": name,
+        "method": method,
+        "unit_ids": [str(k) for k in row_ids],
+        "sample_index": frames[order].astype(np.int64),
+        "unit_index": units[order],
+        "sigma_uV": np.asarray(found.sigma_uV, dtype=np.float64),
+        "threshold_uV": np.asarray(found.threshold_uV, dtype=np.float64),
+        "coverage": [(0, n_frames)],
+        "extraction": {
+            "method": method,
+            "method_hash": canonical_hash(method),
+            "state_from_frame": found.state_from_frame,
+            "software": {
+                "producer": PRODUCER,
+                "component": f"{COMPONENT}.detection",
+                "version": _version(),
+                "commit": None,
+            },
+            "from": None,
+            "dropped": 0,
+        },
+    }
+
+
+def _sorting_record(record: Mapping, detection: Mapping, role: str) -> dict:
+    """The record of a channel sorting store: each row's stages followed by the method's."""
+    flt = detection["method"]["filter"]
+    attribution = "livn threshold detector"
+    stages = [
+        {
+            "role": role,
+            "status": "known",
+            "transform": {
+                "bandpass": {
+                    "passband": {
+                        "low_cut_hz": flt["low_cut_hz"],
+                        "high_cut_hz": flt["high_cut_hz"],
+                    },
+                    "design": "butterworth, order 2, causal",
+                }
+            },
+            "attribution": attribution,
+        },
+        {
+            "role": role,
+            "status": "known",
+            "transform": {"extract": {"method": "threshold"}},
+            "attribution": attribution,
+        },
+    ]
+    rows = record.get("rows") or {}
+    return {
+        **record,
+        "space": "channel",
+        "rows": {key: [*rows.get(key, []), *stages] for key in detection["unit_ids"]},
+    }
+
+
+def _write_sorting(zarr, store: str, detection: Mapping, fs: float, mode: str) -> None:
+    """A channel sorting store's arrays and coverage, all but its ``rsf/`` group."""
+    root = zarr.open_group(
+        store,
+        mode=mode,
+        attributes={
+            "sampling_frequency": fs,
+            "num_segments": 1,
+            "annotations": {RECORD_KEY: detection["record"]},
+        },
+    )
+    units = detection["unit_ids"]
+    _strings(root, "unit_ids", units)
+    _array(root, "spikes/sample_index", detection["sample_index"])
+    _array(root, "spikes/unit_index", detection["unit_index"])
+    _array(
+        root,
+        "spikes/segment_slices",
+        np.asarray([[0, len(detection["sample_index"])]], dtype=np.int64),
+    )
+    _strings(root, "properties/channel", units)
+    _strings(root, "properties/band", detection.get("band") or ["wide"] * len(units))
+    _array(root, "properties/sigma_uV", detection["sigma_uV"])
+    _array(root, "properties/threshold_uV", detection["threshold_uV"])
+    # its own hierarchy, so rsf/zarr.json is not created before the store is complete
+    coverage = zarr.open_group(os.path.join(store, RSF, "coverage"), mode="w")
+    spans = np.asarray(detection["coverage"], dtype=np.int64).reshape(-1, 2)
+    _array(coverage, "frame_start", spans[:, 0])
+    _array(coverage, "n_frames", spans[:, 1])
+
+
+def detect(
+    path: str | os.PathLike,
+    method: Mapping,
+    *,
+    sigma_uV: Mapping[str, float] | None = None,
+    label: str | None = None,
+) -> str:
+    """Run a threshold ``method`` on a finished session's stored rows and add the result as
+    a channel-space sorting store, ``sortings/<label>-<store_id>.zarr``.
+
+    The store is an added store (the session's ``stores`` does not list it, so a copy may
+    lack it), its stages have the role ``analysis``, and it covers every frame of the
+    session's valid spans. ``sigma_uV`` gives each searched row's sigma by row id (the one a
+    live detector froze) instead of estimating it, and every frame is then searched.
+    ``label`` defaults to ``threshold-`` and the first 12 hex digits of the method's hash.
+
+    Returns:
+        The store's path relative to the session
+    """
+    from livn.io.detection import MethodError, check_method
+    from livn.utils import canonical_hash
+
+    zarr = _zarr()
+    recording = RsfRecording(path)
+    try:
+        method = check_method(method)
+    except MethodError as e:
+        raise RSFError(str(e)) from e
+    label = f"threshold-{canonical_hash(method)[:12]}" if label is None else label
+    if not STORE_NAME.fullmatch(label):
+        raise RSFError(f"label {label!r} is not a store name")
+    store_id = uuid.uuid4().hex
+    relative = f"{SORTINGS}/{label}-{store_id}.zarr"
+    created_at = _now()
+
+    # the rows as one stream, the way a detector on the instrument sees them; what it finds
+    # outside the valid spans (lost frames, dropped samples) is not kept, and coverage says so
+    # a row is searched unless rsf/channels.json describes its channel as something other
+    # than an electrode or the reference electrode (an auxiliary input, a digital word),
+    # which is the set the closed-loop detector searches
+    others = {
+        name
+        for name, channel in recording.channels().items()
+        if channel.get("kind") != "reference"
+    }
+    names = recording.row_property("channel")
+    keys = list(recording._keys)
+    searched = [
+        k for i, k in enumerate(keys) if names is None or str(names[i]) not in others
+    ]
+    n = recording.num_samples()
+    step = max(1, round(recording.fs) * 10)
+    blocks = (
+        recording.read(0, start, min(step, n - start), channels=searched)
+        for start in range(0, n, step)
+    )
+    given = None
+    if sigma_uV is not None:
+        missing = [k for k in searched if str(k) not in sigma_uV]
+        if missing:
+            raise RSFError(f"sigma_uV has no sigma for the searched rows {missing}")
+        given = np.asarray([float(sigma_uV[str(k)]) for k in searched])
+    detection = _run_detector(label, method, blocks, recording.fs, searched, given)
+    spans = recording.valid_spans()
+    frames = detection["sample_index"]
+    inside = np.zeros(len(frames), dtype=bool)
+    for start, stop in spans.tolist():
+        inside |= (frames >= start) & (frames < stop)
+    band = recording.row_property("band")
+    rows = [keys.index(k) for k in searched]
+    detection.update(
+        sample_index=frames[inside],
+        unit_index=detection["unit_index"][inside],
+        coverage=[(int(a), int(b - a)) for a, b in spans.tolist()],
+        band=None if band is None else [str(band[i]) for i in rows],
+    )
+    detection["record"] = _sorting_record(
+        {**recording.record, "space": "channel"}, detection, "analysis"
+    )
+
+    store = os.path.join(recording.path, relative)
+    os.makedirs(os.path.dirname(store), exist_ok=True)
+    _write_sorting(zarr, store, detection, recording.fs, mode="w-")
+    _minimal_group(
+        store,
+        str(recording.record.get("recording_id") or ""),
+        store_id=store_id,
+        extraction=detection["extraction"],
+        created_at=created_at,
+    )
+    _index_store(
+        recording._documents,
+        {"path": relative, "space": "channel", "written_by": PRODUCER},
+    )
+    return relative
+
+
+def _index_store(documents: str, entry: dict) -> None:
+    """Add ``entry`` to the advisory index ``rsf/stores.json`` of what this copy holds."""
+    index_path = os.path.join(documents, "stores.json")
+    index = _json_file(index_path)
+    index = (
+        [e for e in index if e.get("path") != entry["path"]]
+        if isinstance(index, list)
+        else []
+    )
+    index.append(entry)
+    temporary = f"{index_path}.{uuid.uuid4().hex}.tmp"
+    _write_json(temporary, index)
+    os.replace(temporary, index_path)
+
+
 def _spike_frames(
     events, *, t0, dt, n_frames, sources
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -2699,18 +3119,30 @@ def _group_node(directory: str, attributes: dict) -> None:
         f.write(json.dumps(node, allow_nan=False, indent=2) + "\n")
 
 
-def _minimal_group(store: str, recording_id: str) -> None:
+def _minimal_group(
+    store: str,
+    recording_id: str,
+    *,
+    store_id: str | None = None,
+    extraction: Mapping | None = None,
+    created_at: str | None = None,
+) -> str:
+    """Write a derived store's ``rsf/`` group, the store's last write: it is complete from
+    here on. Returns its ``store_id``, minted unless given."""
+    store_id = uuid.uuid4().hex if store_id is None else store_id
     now = _now()
-    _group_node(
-        os.path.join(store, RSF),
-        {
-            "format": FORMAT,
-            "recording_id": recording_id,
-            "created_at": now,
-            "producer": _producer(),
-            "finished_at": now,
-        },
-    )
+    attributes: dict[str, Any] = {
+        "format": FORMAT,
+        "recording_id": recording_id,
+        "store_id": store_id,
+        "created_at": now if created_at is None else created_at,
+        "producer": _producer(),
+    }
+    if extraction is not None:
+        attributes["extraction"] = extraction
+    attributes["finished_at"] = now
+    _group_node(os.path.join(store, RSF), attributes)
+    return store_id
 
 
 def _note_version(
@@ -2775,6 +3207,8 @@ def _array(group, name: str, values: np.ndarray, chunks=None) -> None:
         chunks=chunks,
         compressors=None,
         fill_value=0,
+        # an absent chunk means missing data to a reader
+        config={"write_empty_chunks": True},
     )
     if values.size:
         array[...] = values
@@ -2840,6 +3274,68 @@ class Condition:
     author: str | None = None
 
 
+@dataclass(frozen=True)
+class Sorting:
+    """A sorting store of a session (:meth:`RsfRecording.sortings`).
+
+    Attributes:
+        path: Its path relative to the session, e.g. ``sortings/live.zarr``
+        original: Whether the session was made with it: listed in ``traces.zarr``'s
+            ``stores``, so every complete copy holds it. ``False`` for an added store, one
+            written into a copy later, and for every store of a session without ``stores``
+        space: Its record's ``space``: ``"channel"`` when each unit is the events found in
+            one row, ``"source"`` for inferred sources; ``None`` when it has no record
+        role: The ``role`` of its record's last stage, the ``extract``: ``"acquisition"``
+            for a method that ran while the session was recorded, ``"analysis"`` for one
+            run on the stored rows afterwards
+        store_id: Its ``store_id``, the end of an added store's path
+        method_hash: The ``method_hash`` of its ``extraction``, which runs of one method
+            share
+        coverage: Whether it states its coverage (:meth:`RsfRecording.coverage`)
+    """
+
+    path: str
+    original: bool
+    space: str | None = None
+    role: str | None = None
+    store_id: str | None = None
+    method_hash: str | None = None
+    coverage: bool = False
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.path).removesuffix(".zarr")
+
+
+class SortingEvents(Events):
+    """The events of a sorting-layout store, with what the store says beside them.
+
+    Attributes:
+        units: Every unit id the store holds, silent units included; for a ``channel``
+            store, the row ids it searched
+        coverage: ``(k, 2)`` ``[start, stop)`` ms on the axis of ``times``: the spans the
+            store's method processed, or ``None`` when it does not say. Outside them no
+            event is not silence
+        space: The store's ``space`` (``"channel"``, ``"source"``), or ``None``
+    """
+
+    __slots__ = ("coverage", "space", "units")
+
+    def __init__(self, *args, units=None, coverage=None, space=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "coverage", coverage)
+        object.__setattr__(self, "space", space)
+
+    def __getstate__(self) -> dict:
+        return {
+            **super().__getstate__(),
+            "units": self.units,
+            "coverage": self.coverage,
+            "space": self.space,
+        }
+
+
 class RsfRecording:
     """A session opened lazily: the zarr arrays stay on disk and :meth:`read` touches only
     the chunks of the window it is asked for, so it is cheap to call from many threads
@@ -2848,22 +3344,37 @@ class RsfRecording:
     ``growing=True`` opens a store that is still being written (no ``finished_at``): its
     tables are read to their shortest column, and :attr:`stimulus_final_to` says how far its
     delivered stimulus is final.
+
+    Pass a ``storage`` to read from elsewhere than the local filesystem (:class:`Storage`).
     """
 
-    def __init__(self, path: str | os.PathLike, *, growing: bool = False):
+    def __init__(
+        self,
+        path: str | os.PathLike,
+        *,
+        growing: bool = False,
+        fill_missing: bool = False,
+        storage: Storage | None = None,
+    ):
         self.path = os.fspath(path)
         self.growing = bool(growing)
+        self.fill_missing = bool(fill_missing)
+        self._storage = storage or LocalStorage()
+        if not _local(storage):
+            self.path = _key(self.path).strip("/")
         self._open()
 
-    def _open(self) -> None:
-        zarr = _zarr()
+    @property
+    def storage(self) -> Storage:
+        return self._storage
 
+    def _open(self) -> None:
         path = self.path
         traces_path = os.path.join(path, "traces.zarr")
-        if not os.path.isfile(os.path.join(traces_path, "zarr.json")):
+        if not _isfile(os.path.join(traces_path, "zarr.json"), storage=self._storage):
             raise RSFError(f"{path} is not a session: it has no traces.zarr/zarr.json")
         documents = os.path.join(traces_path, RSF)
-        group_attrs = _read_node(documents)
+        group_attrs = _read_node(documents, storage=self._storage)
         if not group_attrs:
             raise RSFError(
                 f"{path} has no traces.zarr/rsf/ group: it is not an RSF session (a "
@@ -2880,8 +3391,8 @@ class RsfRecording:
                 "written: open it with growing=True to follow it"
             )
 
-        root = zarr.open_group(traces_path, mode="r")
-        attrs = _read_node(traces_path)
+        root = _open_group(traces_path, storage=self._storage)
+        attrs = _read_node(traces_path, storage=self._storage)
         self.fs = float(attrs["sampling_frequency"])
         self._dt = 1000.0 / self.fs
         self.record = (attrs.get("annotations") or {}).get(RECORD_KEY) or {}
@@ -2908,11 +3419,21 @@ class RsfRecording:
         self._keys = [str(k) for k in _read(root, "channel_ids")]
         self.channel_ids = _ids_array(self._keys)
         self._column = {key: i for i, key in enumerate(self._keys)}
-        self._traces = _array_of(root, "traces_seg0")  # stays on disk
-        if str(self._traces.dtype) not in TRACE_DTYPES:
+        # the samples stay on disk; a copy may omit them, and then everything else reads
+        self.omissions = _omissions(
+            os.path.join(documents, OMISSIONS), storage=self._storage
+        )
+        self._traces = (
+            _array_of(root, "traces_seg0") if _has(root, "traces_seg0") else None
+        )
+        if self._traces is not None and str(self._traces.dtype) not in TRACE_DTYPES:
             raise RSFError(
                 f"{path}: traces_seg0 is {self._traces.dtype}; RSF traces are int16 or int32"
             )
+        stores = group_attrs.get("stores")
+        self.original_stores = (
+            [str(p) for p in stores] if isinstance(stores, list) else None
+        )
         self._gain = np.asarray(_read(root, "properties/gain_to_uV"), dtype=np.float64)
         self._offset = np.asarray(
             _read(root, "properties/offset_to_uV"), dtype=np.float64
@@ -2955,9 +3476,9 @@ class RsfRecording:
         self._dropped = dropped
 
         self.simulation = None
-        if os.path.isfile(os.path.join(documents, "simulation.json")):
-            with open(
-                os.path.join(documents, "simulation.json"), encoding="utf-8"
+        if _isfile(os.path.join(documents, "simulation.json"), storage=self._storage):
+            with _open_text(
+                os.path.join(documents, "simulation.json"), storage=self._storage
             ) as f:
                 self.simulation = json.load(f)
         self._documents = documents
@@ -2967,10 +3488,12 @@ class RsfRecording:
             os.path.join(documents, "observe.json"),
             os.path.join(documents, "ext", PRODUCER, "observe.json"),
             max_current_uA=max_current_uA,
+            storage=self._storage,
         )
         self.electrode_map = dict(group_attrs.get("electrode_map") or {})
         self._contacts = _probe_contacts(
-            attrs.get("probe") or _json_file(os.path.join(documents, "probe.json")),
+            attrs.get("probe")
+            or _json_file(os.path.join(documents, "probe.json"), storage=self._storage),
             self._keys,
             self.row_property("channel"),
             set(self.channels()),
@@ -2985,7 +3508,7 @@ class RsfRecording:
         self.derived_from = _derived_from(group_attrs.get("derived_from"))
         self.substrate = _string((self.record.get("env") or {}).get("substrate"))
         self.prep = _prep((self.record.get("env") or {}).get("system"))
-        notes = _read_notes(os.path.join(documents, "notes"))
+        notes = _read_notes(os.path.join(documents, "notes"), storage=self._storage)
         self.label = _current_label(notes, group_attrs.get("label", ""))
         self.description = _current_text(notes.get("description", {}).get("session"))
         self.notes = sorted(
@@ -3027,32 +3550,133 @@ class RsfRecording:
         return _string(self.record.get("started_at")) or _string(self.created_at)
 
     def __getstate__(self) -> dict:
-        return {"path": self.path, "growing": self.growing}
+        state = {
+            "path": self.path,
+            "growing": self.growing,
+            "fill_missing": self.fill_missing,
+        }
+        if not _local(self._storage):
+            state["storage"] = self._storage
+        return state
 
     def __setstate__(self, state: dict) -> None:
         self.path = state["path"]
         self.growing = state.get("growing", False)
+        self.fill_missing = state.get("fill_missing", False)
+        self._storage = state.get("storage") or LocalStorage()
         self._open()
 
     @property
     def segments(self) -> int:
         return 1
 
+    @property
+    def samples_omitted(self) -> bool:
+        """Whether this copy does not hold the samples (``traces.zarr/traces_seg0``)."""
+        return self._traces is None
+
     def num_samples(self, segment: int = 0) -> int:
+        """The frames of the segment. A copy that omits the samples knows them only from a
+        ground-truth series of the same frame axis, and otherwise raises :class:`Omitted`."""
         self._segment(segment)
-        return int(self._traces.shape[0])
+        n = self._frames
+        if n is None:
+            raise self._omitted()
+        return n
+
+    @cached_property
+    def _frames(self) -> int | None:
+        if self._traces is not None:
+            return int(self._traces.shape[0])
+        for name in ("voltage", "currents"):
+            store = os.path.join(self.path, "ground_truth", f"{name}.zarr")
+            if _complete(store, storage=self._storage):
+                truth = _open_group(store, storage=self._storage)
+                return int(_array_of(truth, "traces_seg0").shape[0])
+        return None
+
+    def _omitted(self) -> Omitted:
+        entry = next((e for e in self.omissions if e.get("path") == SAMPLES), None)
+        if entry is None:
+            return Omitted(
+                f"{self.path} has no {SAMPLES} and does not list it as omitted in "
+                f"traces.zarr/rsf/{OMISSIONS}: this copy is incomplete. Its metadata, "
+                "sortings and notes read; its samples do not"
+            )
+        by = "".join(
+            f" {word} {entry[key]}"
+            for word, key in (("by", "author"), ("at", "at"))
+            if entry.get(key)
+        )
+        return Omitted(
+            f"the samples of {self.path} ({SAMPLES}) are omitted here (listed in "
+            f"traces.zarr/rsf/{OMISSIONS}{by}): read them from a copy that holds them. "
+            "Its metadata, sortings and notes read without them"
+        )
 
     def read(self, segment, start, length, channels=None) -> np.ndarray:
         """Samples ``[start, start + length)`` of the given channel ids (all by default), as
-        float32 ``(length, channels)`` in uV, each row through its own gain and offset."""
+        float32 ``(length, channels)`` in uV, each row through its own gain and offset.
+        Raises :class:`Omitted` on a copy that does not hold the samples, and
+        :class:`SamplesMissing` when chunks of the window are not in the store."""
         self._segment(segment)
+        if self._traces is None:
+            raise self._omitted()
         start, length = _window(start, length, int(self._traces.shape[0]))
         raw = np.asarray(self._traces[start : start + length, :])
+        # checked after the read, so a chunk removed meanwhile is not read as silence
+        self._check_chunks(start, start + length)
         gain, offset = self._gain, self._offset
         if channels is not None:
             columns = self._columns(channels)
             raw, gain, offset = raw[:, columns], gain[columns], offset[columns]
         return (raw.astype(np.float64) * gain + offset).astype(np.float32)
+
+    def _check_chunks(self, start: int, stop: int) -> None:
+        if self.fill_missing or stop <= start:
+            return
+        array = self._traces
+        grid = getattr(array, "shards", None) or array.chunks
+        rows = int(grid[0])
+        columns = math.ceil(array.shape[1] / grid[1]) if array.shape[1] else 0
+        missing: dict[int, list[str]] = {}
+        for i in range(start // rows, (stop - 1) // rows + 1):
+            for j in range(columns):
+                key = array.metadata.encode_chunk_key((i, j))
+                if not self._chunk_exists(key):
+                    missing.setdefault(i, []).append(f"{SAMPLES}/{key}")
+        if missing:
+            raise self._samples_missing(missing, rows)
+
+    def _chunk_exists(self, key: str) -> bool:
+        return _isfile(os.path.join(self.path, SAMPLES, key), self._storage)
+
+    def _samples_missing(self, missing: dict[int, list[str]], rows: int):
+        n = int(self._traces.shape[0])
+        ranges: list[tuple[int, int]] = []
+        for i in sorted(missing):
+            lo, hi = i * rows, min((i + 1) * rows, n)
+            if ranges and ranges[-1][1] == lo:
+                ranges[-1] = (ranges[-1][0], hi)
+            else:
+                ranges.append((lo, hi))
+        keys = [k for i in sorted(missing) for k in missing[i]]
+        marker = _offload_marker(self.path, storage=self._storage)
+        elsewhere, why = None, "removed, or not yet written"
+        if marker is not None and set(marker["removed"]) & set(keys):
+            elsewhere = _string(marker.get("store_url"))
+            why = "removed here after upload" + (
+                f"; {elsewhere} holds them" if elsewhere else ""
+            )
+        spans = ", ".join(f"[{a}, {b})" for a, b in ranges)
+        return SamplesMissing(
+            f"{self.path}: frames {spans} are not in the store: {len(keys)} trace "
+            f"chunk(s) from {keys[0]} are absent ({why}). Read them from a copy that "
+            "holds them, or pass fill_missing=True to read them as zeros",
+            ranges=ranges,
+            keys=keys,
+            elsewhere=elsewhere,
+        )
 
     def row_property(self, name: str) -> np.ndarray | None:
         """The per-row array ``properties/<name>`` (``"channel"``, ``"band"``,
@@ -3094,23 +3718,25 @@ class RsfRecording:
         """The frame each device tick falls on, float64: ``anchor.frame + (tick -
         anchor.tick) / r`` for the last anchor at or before the tick. NaN for a tick before
         the first anchor, one in a gap (past the frames its anchor governs) and one past the
-        last frame."""
+        last frame. Anchors whose tick steps backwards (earlier than a preceding anchor's
+        tick) are ignored so a minor clock glitch does not make the whole clock unusable."""
         ticks = np.asarray(ticks).astype(np.uint64)
         out = np.full(ticks.shape, np.nan)
         if not len(self._anchor_ticks) or not ticks.size:
             return out
-        if np.any(np.diff(self._anchor_ticks.astype(np.float64)) < 0):
-            raise RSFError(
-                f"{self.path}: the tick anchors go backwards, so a tick names no frame"
-            )
-        k = np.searchsorted(self._anchor_ticks, ticks, side="right") - 1
+        anchor_ticks = self._anchor_ticks
+        anchor_frames = self._anchor_frames
+        if len(anchor_ticks) > 1 and np.any(anchor_ticks[1:] < anchor_ticks[:-1]):
+            keep = anchor_ticks >= np.maximum.accumulate(anchor_ticks)
+            anchor_ticks = anchor_ticks[keep]
+            anchor_frames = anchor_frames[keep]
+        k = np.searchsorted(anchor_ticks, ticks, side="right") - 1
         ok = k >= 0
         delta = np.zeros(ticks.shape, dtype=np.float64)
-        delta[ok] = (ticks[ok] - self._anchor_ticks[k[ok]]).astype(np.float64)
-        frame = np.where(
-            ok, self._anchor_frames[np.maximum(k, 0)] + delta / self._r, np.nan
-        )
-        ends = np.append(self._anchor_frames[1:], self.num_samples())
+        delta[ok] = (ticks[ok] - anchor_ticks[k[ok]]).astype(np.float64)
+        frame = np.where(ok, anchor_frames[np.maximum(k, 0)] + delta / self._r, np.nan)
+        last = np.inf if self._frames is None else self._frames
+        ends = np.append(anchor_frames[1:].astype(np.float64), last)
         inside = ok & (frame < ends[np.maximum(k, 0)])
         out[inside] = frame[inside]
         return out
@@ -3141,7 +3767,7 @@ class RsfRecording:
         """The inverse of :meth:`elapsed`: the fractional frame at each time after frame 0,
         NaN for a time in a gap or outside the stored frames."""
         seconds = np.asarray(seconds, dtype=np.float64)
-        n = self.num_samples()
+        n = np.inf if self._frames is None else self._frames
         if len(self._anchor_frames):
             first = float(self._anchor_frames[0])
             offsets = (seconds - first / self.fs) * self.tick_rate
@@ -3233,25 +3859,109 @@ class RsfRecording:
         return StimMarkers(tick=ticks, frame=self.frame_at(ticks), channel=channels)
 
     def ext(self, producer: str, name: str):
-        """The JSON document ``rsf/ext/<producer>/<name>``, or ``None``: what a producer keeps
-        that the format does not define (opaque to everyone else)."""
-        path = os.path.join(self._documents, "ext", producer, name)
-        if not os.path.isfile(path):
+        """The document ``rsf/ext/<producer>/<name>``, or ``None``: what a producer keeps
+        that the format does not define (opaque to everyone else). JSON, or a list of records
+        for a ``.jsonl``/``.ndjson`` log."""
+        path = self.ext_path(producer, name)
+        if not _isfile(path, storage=self._storage):
             return None
-        with open(path, encoding="utf-8") as f:
+        with _open_text(path, storage=self._storage) as f:
+            if name.endswith((".jsonl", ".ndjson")):
+                lines = f.read().splitlines()
+                out = []
+                for i, line in enumerate(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        if self.growing and i == len(lines) - 1:
+                            break
+                        raise
+                return out
             return json.load(f)
 
-    def sortings(self) -> list[str]:
-        """The session's sorting stores besides its ground truth, as paths relative to it."""
+    def ext_path(self, producer: str, name: str = "") -> str:
+        """The path of ``rsf/ext/<producer>/<name>``, local or a key in :attr:`storage`."""
+        parts = [producer, *name.split("/")] if name else [producer]
+        if any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"{producer!r}/{name!r} is not a name under rsf/ext/")
+        return os.path.join(self._documents, "ext", *parts)
+
+    def ext_files(self, producer: str) -> list[str]:
+        """The files under ``rsf/ext/<producer>/`` by name relative to it, sorted."""
+        root, found, pending = self.ext_path(producer), [], [""]
+        while pending:
+            folder = pending.pop()
+            for name in _list_names(self._storage, _key(os.path.join(root, folder))):
+                relative = f"{folder}/{name}" if folder else name
+                if self._storage.exists(_key(os.path.join(root, relative))):
+                    found.append(relative)
+                else:
+                    pending.append(relative)
+        return sorted(found)
+
+    def open_ext(self, producer: str, name: str, mode: str = "rb"):
+        """``rsf/ext/<producer>/<name>`` opened for reading (``"rb"`` or ``"r"``)."""
+        if mode not in ("r", "rb"):
+            raise ValueError(f"extensions are read-only, not opened with {mode!r}")
+        path = self.ext_path(producer, name)
+        if _local(self._storage):
+            return open(path, mode, **({"encoding": "utf-8"} if mode == "r" else {}))
+        data = _read_bytes(self._storage, _key(path))
+        return io.StringIO(data.decode("utf-8")) if mode == "r" else io.BytesIO(data)
+
+    def sortings(self) -> list[Sorting]:
+        """The session's sorting stores besides its ground truth (a sorter's output, a
+        detector's crossings), as :class:`Sorting`, ordered by path. A store that is not
+        complete, or whose ``store_id`` has a written removal, is not listed; neither is
+        one this copy omits, which it does not hold."""
+        removed = _removed_stores(
+            os.path.join(self._documents, "notes"), storage=self._storage
+        )
+        original = set(self.original_stores or ())
         found = []
-        for entry in sorted(os.listdir(self.path)):
+        for relative in self._sorting_paths():
+            store = os.path.join(self.path, relative)
+            group = _read_node(os.path.join(store, RSF), storage=self._storage)
+            if not group.get("finished_at"):
+                continue
+            store_id = _string(group.get("store_id"))
+            if store_id is not None and store_id in removed:
+                continue
+            record = (
+                _read_node(store, storage=self._storage).get("annotations") or {}
+            ).get(RECORD_KEY) or {}
+            extraction = group.get("extraction")
+            extraction = extraction if isinstance(extraction, Mapping) else {}
+            found.append(
+                Sorting(
+                    path=relative,
+                    original=relative in original,
+                    space=_string(record.get("space")),
+                    role=_extract_role(record),
+                    store_id=store_id,
+                    method_hash=_string(extraction.get("method_hash")),
+                    coverage=_isdir(
+                        os.path.join(store, RSF, "coverage"), storage=self._storage
+                    ),
+                )
+            )
+        return found
+
+    def _sorting_paths(self) -> list[str]:
+        found = []
+        for entry in sorted(_listdir(self.path, storage=self._storage)):
             here = os.path.join(self.path, entry)
             if entry.endswith(".zarr"):
                 candidates = [entry] if entry != "traces.zarr" else []
-            elif os.path.isdir(here) and entry not in ("ground_truth", "uncertainty"):
+            elif _isdir(here, storage=self._storage) and entry not in (
+                "ground_truth",
+                "uncertainty",
+            ):
                 candidates = [
                     f"{entry}/{name}"
-                    for name in sorted(os.listdir(here))
+                    for name in sorted(_listdir(here, storage=self._storage))
                     if name.endswith(".zarr")
                 ]
             else:
@@ -3259,37 +3969,115 @@ class RsfRecording:
             found += [
                 c
                 for c in candidates
-                if os.path.isfile(os.path.join(self.path, c, "unit_ids", "zarr.json"))
+                if _isfile(
+                    os.path.join(self.path, c, "unit_ids", "zarr.json"),
+                    storage=self._storage,
+                )
             ]
         return found
 
-    def spikes(self, segment: int = 0, sorting: str | None = None) -> Events:
-        """The ground-truth spikes, or with ``sorting`` those of one of :meth:`sortings`, named
-        by its path or, when that is unambiguous, by its name."""
-        self._segment(segment)
-        from livn.run import Events
+    def extraction(self, sorting: str | Sorting) -> dict | None:
+        """The ``extraction`` attribute of a sorting store (its method, ``method_hash``,
+        ``state_from_frame``, ``software``, ``from``, ``dropped``), or ``None`` when it
+        states none. Raises :class:`RSFError` when ``method_hash`` is not the hash of
+        ``method``: such a store does not conform."""
+        from livn.utils import canonical_hash
 
-        ids, samples = self._sorting(sorting)
-        return Events(
+        relative = self._sorting_path(sorting)
+        group = _read_node(
+            os.path.join(self.path, relative, RSF), storage=self._storage
+        )
+        extraction = group.get("extraction")
+        if not isinstance(extraction, Mapping):
+            return None
+        extraction = dict(extraction)
+        method, stated = extraction.get("method"), extraction.get("method_hash")
+        if isinstance(method, Mapping) and stated is not None:
+            try:
+                actual = canonical_hash(method)
+            except (TypeError, ValueError) as e:
+                raise RSFError(
+                    f"{self.path}/{relative}: the extraction method is not JSON ({e})"
+                ) from e
+            if actual != stated:
+                raise RSFError(
+                    f"{self.path}/{relative}: method_hash {stated!r} is not the hash of "
+                    f"its method ({actual!r}); such a store does not conform"
+                )
+        return extraction
+
+    def coverage(self, sorting: str | Sorting) -> np.ndarray | None:
+        """The spans a sorting store's method processed, ``(k, 2)`` float64 ``[start, stop)``
+        in ms on the axis of :meth:`spikes`' times (from frame 0), ascending and disjoint;
+        ``None`` when the store does not say. Outside them the store says nothing: no event
+        there is not silence."""
+        frames = self._coverage_frames(self._sorting_path(sorting))
+        return None if frames is None else frames.astype(np.float64) * self._dt
+
+    def _coverage_frames(self, relative: str) -> np.ndarray | None:
+        """``(k, 2)`` int64 ``[start, stop)`` frames of a store's ``rsf/coverage/``."""
+        store = os.path.join(self.path, relative)
+        if not _isfile(
+            os.path.join(store, RSF, "coverage", "zarr.json"), storage=self._storage
+        ):
+            return None
+        table = _open_group(os.path.join(store, RSF, "coverage"), storage=self._storage)
+        start = np.asarray(_read(table, "frame_start"), dtype=np.int64)
+        count = np.asarray(_read(table, "n_frames"), dtype=np.int64)
+        if start.shape != count.shape or np.any(count < 0):
+            raise RSFError(
+                f"{self.path}/{relative}: rsf/coverage/ is not a table of spans"
+            )
+        spans = np.stack([start, start + count], axis=1).reshape(-1, 2)
+        if np.any(spans[1:, 0] < spans[:-1, 1]):
+            raise RSFError(
+                f"{self.path}/{relative}: rsf/coverage/ is not ascending and disjoint"
+            )
+        return spans
+
+    def spikes(self, segment: int = 0, sorting: str | Sorting | None = None) -> Events:
+        """The ground-truth spikes, or with ``sorting`` those of one of :meth:`sortings`, named
+        by its path or, when that is unambiguous, by its name.
+
+        The events are :class:`SortingEvents`: ``units`` lists every unit the store holds,
+        silent ones too (for a ``channel`` store, the rows it searched), and ``coverage`` is
+        :meth:`coverage` (``None`` for the ground truth and for a store that does not say).
+        """
+        self._segment(segment)
+        relative = (
+            "ground_truth/spikes.zarr"
+            if sorting is None
+            else self._sorting_path(sorting)
+        )
+        units, ids, samples, space = self._sorting(relative)
+        coverage = None if sorting is None else self._coverage_frames(relative)
+        n = self._frames
+        return SortingEvents(
             ids=ids,
             times=samples * self._dt,
             t0=self._t0,
-            duration=self.num_samples() * self._dt,
+            duration=None if n is None else n * self._dt,
+            units=units,
+            coverage=None if coverage is None else coverage * self._dt,
+            space=space,
         )
 
     def stimulation_records(self) -> list[dict]:
         """The ``stimulation`` attribute of every ``rsf/stimulation/<NNNN>/``, in start order,
         each as written plus its ``index`` (the ``program`` of its ``stim_events`` rows). A
         record with ``kind`` has the neutral members; the producer's own member (``livn``,
-        ...) is opaque to every other reader."""
+        ...) is opaque to every other reader. ``labels`` and ``event_labels``, when present,
+        name what the record and its events were for (:meth:`labels`)."""
         root = os.path.join(self._documents, "stimulation")
-        if not os.path.isdir(root):
+        if not _isdir(root, storage=self._storage):
             return []
         records = []
-        for name in sorted(os.listdir(root)):
+        for name in sorted(_listdir(root, storage=self._storage)):
             if not re.fullmatch(r"[0-9]{4}", name):
                 continue
-            record = _read_node(os.path.join(root, name)).get("stimulation")
+            record = _read_node(os.path.join(root, name), storage=self._storage).get(
+                "stimulation"
+            )
             if isinstance(record, Mapping):
                 records.append({**record, "index": int(name)})
         return records
@@ -3478,7 +4266,9 @@ class RsfRecording:
                 "text": None,
             }
         versions = _read_notes(
-            os.path.join(self._documents, "notes"), (CALIBRATION,)
+            os.path.join(self._documents, "notes"),
+            (CALIBRATION,),
+            storage=self._storage,
         ).get(CALIBRATION, {})
         for item, history in versions.items():
             current = _current(history)
@@ -3486,9 +4276,14 @@ class RsfRecording:
                 continue
             if current["full_scale"].get("units") != out[item]["units"]:
                 continue  # a calibration states the channel's own units
+            value = current["full_scale"]["value"]
+            if value is None:
+                curve = _power_curve(current.get("power_curve"))
+                if curve is not None:
+                    value = curve[-1][1]
             out[item] = {
                 "units": current["full_scale"]["units"],
-                "value": current["full_scale"]["value"],
+                "value": value,
                 "source": "calibration",
                 "measured_at": current["measured_at"],
                 "method": current["method"],
@@ -3516,7 +4311,9 @@ class RsfRecording:
                 "source": None if nm is None else "record",
             }
         versions = _read_notes(
-            os.path.join(self._documents, "notes"), (CALIBRATION,)
+            os.path.join(self._documents, "notes"),
+            (CALIBRATION,),
+            storage=self._storage,
         ).get(CALIBRATION, {})
         for item, history in versions.items():
             current = _current(history)
@@ -3535,13 +4332,17 @@ class RsfRecording:
     def stimulus_calibrations(self) -> dict[str, dict]:
         """The current ``stimulus_calibration`` version of each channel that has one (not
         removed), by channel id: ``{"full_scale", "measured_at", "method", "text",
-        "wavelength_nm", "wavelength_basis", "latency_ms", "position", "at", "author"}``,
-        each ``None`` where the version does not say. ``latency_ms`` is how long after the
-        delivered edge the stimulus reaches the sample, stated by the version's measurement.
-        ``position`` is where the version places the channel in the probe frame, ``{"x",
-        "y", "radius", "uncertainty", "basis"}``."""
+        "wavelength_nm", "wavelength_basis", "latency_ms", "position", "power_curve",
+        "at", "author"}``, each ``None`` where the version does not say. ``latency_ms``
+        is how long after the delivered edge the stimulus reaches the sample, stated by
+        the version's measurement. ``position`` is where the version places the channel
+        in the probe frame, ``{"x", "y", "radius", "uncertainty", "basis"}``.
+        ``power_curve`` is an optional piecewise-linear ``[[level, value], ...]`` lookup
+        table mapping normalised ``[0, 1]`` commands to physical units."""
         versions = _read_notes(
-            os.path.join(self._documents, "notes"), (CALIBRATION,)
+            os.path.join(self._documents, "notes"),
+            (CALIBRATION,),
+            storage=self._storage,
         ).get(CALIBRATION, {})
         out = {}
         for item, history in sorted(versions.items()):
@@ -3557,6 +4358,7 @@ class RsfRecording:
                 "wavelength_basis": _string(current.get("wavelength_basis")),
                 "latency_ms": _latency(current.get("latency_ms")),
                 "position": _noted_position(current, self.electrode_map.get("wiring")),
+                "power_curve": _power_curve(current.get("power_curve")),
                 "at": current["at"],
                 "author": current["author"],
             }
@@ -3566,14 +4368,14 @@ class RsfRecording:
         """The session's named spans, the current version of each ``rsf/notes/epoch/``
         item that is not removed, ordered by ``frame`` and then ``end_frame``: ``{"item",
         "frame", "end_frame", "kind", "text", "parent", "programs", "origin", "open",
-        "parent_missing", "author", "at", "carried_from"}``.
+        "parent_missing", "author", "at", "carried_from", "labels"}``.
 
         An epoch still open in a complete store ends at the store's length, with ``open``
         ``True``; in a growing one ``end_frame`` is ``None``. A ``parent`` that names no
         current epoch is read as ``None``, with ``parent_missing`` ``True``."""
-        versions = _read_notes(os.path.join(self._documents, "notes"), (EPOCH,)).get(
-            EPOCH, {}
-        )
+        versions = _read_notes(
+            os.path.join(self._documents, "notes"), (EPOCH,), storage=self._storage
+        ).get(EPOCH, {})
         current = {
             item: version
             for item, version in (
@@ -3581,7 +4383,7 @@ class RsfRecording:
             )
             if version is not None and not version["removed"]
         }
-        n = self.num_samples()
+        n = self._frames
         out = []
         for item, version in current.items():
             parent = version["parent"]
@@ -3604,6 +4406,7 @@ class RsfRecording:
                     "author": version["author"],
                     "at": version["at"],
                     "carried_from": _string(version.get("carried_from")),
+                    "labels": dict(version.get("labels") or {}),
                 }
             )
         return sorted(
@@ -3622,8 +4425,11 @@ class RsfRecording:
         rows = self.stim_events()
         frames = rows.frame[rows.program == int(index)]
         first = int(frames.min()) if len(frames) else None
+        return self._epochs_holding(int(index), first, self.epochs())
+
+    def _epochs_holding(self, index: int, first: int | None, epochs) -> list[dict]:
         out = []
-        for epoch in self.epochs():
+        for epoch in epochs:
             if epoch["programs"] is not None:
                 if int(index) in epoch["programs"]:
                     out.append(epoch)
@@ -3636,6 +4442,48 @@ class RsfRecording:
             ):
                 out.append(epoch)
         return out
+
+    def labels(self, index: int, event: int | None = None) -> dict:
+        """The labels of the stimulation record ``index`` (of its ``event``, when given),
+        merged from the outside in: the epochs it belongs to (:meth:`epoch_of`, the widest
+        first), the record's ``labels``, then the event's in ``event_labels``. An inner
+        name overrides an outer one."""
+        record = next(
+            (r for r in self.stimulation_records() if r["index"] == int(index)), None
+        )
+        if record is None:
+            raise IndexError(f"{self.path} has no stimulation record {index}")
+        rows = self.stim_events()
+        frames = rows.frame[rows.program == int(index)]
+        first = int(frames.min()) if len(frames) else None
+        out = _merged_labels(self._epochs_holding(int(index), first, self.epochs()))
+        out.update(record.get("labels") or {})
+        if event is not None:
+            out.update((record.get("event_labels") or {}).get(str(int(event)), {}))
+        return out
+
+    def stim_event_labels(self, resolve: bool = True) -> list[dict]:
+        """:meth:`labels` of each row of :meth:`stim_events` (``resolve`` as there), in the
+        rows' order: one dict per row, empty when nothing labels it."""
+        rows = self.stim_events(resolve=resolve)
+        if not len(rows):
+            return []
+        records = {r["index"]: r for r in self.stimulation_records()}
+        epochs = self.epochs()
+        base: dict[int, dict] = {}
+        for program in np.unique(rows.program).tolist():
+            frames = rows.frame[rows.program == program]
+            first = int(frames.min()) if len(frames) else None
+            out = _merged_labels(self._epochs_holding(program, first, epochs))
+            out.update((records.get(program) or {}).get("labels") or {})
+            base[program] = out
+        return [
+            {
+                **base[p],
+                **((records.get(p) or {}).get("event_labels") or {}).get(str(e), {}),
+            }
+            for p, e in zip(rows.program.tolist(), rows.event.tolist(), strict=True)
+        ]
 
     def sources(self) -> dict | None:
         """The simulated sources of ``simulation.json``: ``{"ids", "coordinates_um",
@@ -3719,9 +4567,35 @@ class RsfRecording:
 
     def _table_store(self, name: str):
         store = os.path.join(self.path, "ground_truth", f"{name}.zarr")
-        if not _complete(store):
+        if not _complete(store, storage=self._storage):
             return None
-        return _zarr().open_group(store, mode="r")
+        return _open_group(store, storage=self._storage)
+
+    def channel_descriptions(self) -> list[dict]:
+        """Describe all signal rows in ``channel_ids`` order, including electrodes."""
+        auxiliary = self.channels()
+        result = {
+            str(identifier): {
+                **auxiliary.get(str(identifier), {}),
+                "row": row,
+                "id": str(identifier),
+                "position": None,
+                "position_units": "um",
+                "bad": bool(identifier in self.bad_channels),
+            }
+            for row, identifier in enumerate(self.channel_ids)
+        }
+        coordinates = getattr(self.io, "electrode_coordinates", None)
+        if coordinates is not None:
+            for coordinate in np.asarray(coordinates):
+                identifier = float(coordinate[0])
+                contact = (
+                    str(int(identifier)) if identifier.is_integer() else str(identifier)
+                )
+                row_key = self.electrode_rows.get(contact, contact)
+                if row_key in result:
+                    result[row_key]["position"] = [float(x) for x in coordinate[1:4]]
+        return list(result.values())
 
     def channels(self) -> dict[str, dict]:
         """The session's described channels that are not electrodes, by channel name, from
@@ -3739,10 +4613,10 @@ class RsfRecording:
         not here: what a row of the wiring is stays the wiring's. No document: ``{}``, the store
         says nothing about its other channels."""
         path = os.path.join(self._documents, CHANNELS_DOCUMENT)
-        if not os.path.isfile(path):
+        if not _isfile(path, storage=self._storage):
             return {}
         try:
-            with open(path, encoding="utf-8") as f:
+            with _open_text(path, storage=self._storage) as f:
                 document = json.load(f)
         except (OSError, ValueError):
             return {}
@@ -3757,9 +4631,9 @@ class RsfRecording:
             if isinstance(description, Mapping)
         }
 
-        versions = _read_notes(os.path.join(self._documents, "notes"), (CHANNEL,)).get(
-            CHANNEL, {}
-        )
+        versions = _read_notes(
+            os.path.join(self._documents, "notes"), (CHANNEL,), storage=self._storage
+        ).get(CHANNEL, {})
         for item, history in versions.items():
             current = _current(history)
             if current is None or current["removed"]:
@@ -3858,28 +4732,36 @@ class RsfRecording:
         ``(quantity, item)``, at ``frame``, over the window ``[start, start + length)``, or by
         default over the whole session."""
         self._segment(segment)
-        n = self.num_samples()
+        n = self._frames  # None on a copy without its samples: the window is unbounded
         if frame is not None:
             if start is not None or length is not None:
                 raise ValueError("environment() takes a frame or a window, not both")
             a = int(frame)
-            if a < 0 or a > n:
+            if a < 0 or (n is not None and a > n):
                 raise IndexError(f"frame {a} is outside 0..{n}")
             b = a + 1
         else:
             a = 0 if start is None else int(start)
-            a, length = _window(a, n - a if length is None else length, n)
-            b = a + max(length, 1)
+            if length is None and n is None:
+                a, b = _window(a, 0, None)[0], np.iinfo(np.int64).max
+            else:
+                if length is None:
+                    assert n is not None
+                    length = n - a
+                a, length = _window(a, length, n)
+                b = a + max(length, 1)
 
         out: dict[tuple[str, str], Condition] = {}
         table = _table(self._root, CONDITIONS, CONDITION_COLUMNS)
         if table is not None and len(table["frame"]):
-            items = _read_node(os.path.join(self._documents, CONDITIONS)).get("items")
+            items = _read_node(
+                os.path.join(self._documents, CONDITIONS), storage=self._storage
+            ).get("items")
             items = items if isinstance(items, Mapping) else {}
             out.update(_conditions_from_table(table, items, a, b, basis))
 
         versions = _read_notes(
-            os.path.join(self._documents, "notes"), (CONDITION,)
+            os.path.join(self._documents, "notes"), (CONDITION,), storage=self._storage
         ).get(CONDITION, {})
         for key, history in versions.items():
             current = _current(history)
@@ -3945,7 +4827,7 @@ class RsfRecording:
         A growing store's rows are final up to :attr:`stimulus_final_to`.
         """
         self._segment(segment)
-        start, length = _window(start, length, self.num_samples())
+        start, length = _window(start, length, self._frames)
         channels, held = self._held_stimulus()
         shifts = np.zeros(len(channels), dtype=np.int64)
         if latency:
@@ -3971,11 +4853,19 @@ class RsfRecording:
                 f"{self.path}: the full scale of {unknown[:5]} is unknown (no calibration), "
                 "so their stimulus is known only relatively; read physical=False"
             )
-        factor = np.asarray(
-            [_livn_scale(c["kind"], scales[c["id"]]["value"]) for c in channels],
-            dtype=np.float64,
-        )
-        return (out * factor).astype(np.float32)
+        calibrations = self.stimulus_calibrations()
+        result = np.empty_like(out, dtype=np.float64)
+        for column, c in enumerate(channels):
+            curve = (calibrations.get(c["id"]) or {}).get("power_curve")
+            if c["kind"] == "light" and curve is not None:
+                xs = np.asarray([p[0] for p in curve], dtype=np.float64)
+                ys = np.asarray([p[1] for p in curve], dtype=np.float64)
+                result[:, column] = np.interp(np.clip(out[:, column], 0.0, 1.0), xs, ys)
+            else:
+                result[:, column] = out[:, column] * _livn_scale(
+                    c["kind"], scales[c["id"]]["value"]
+                )
+        return result.astype(np.float32)
 
     def stimulus_frame(self, record: Mapping | int) -> dict:
         """Which frame a stimulation record's light shapes are in, and how they reach the
@@ -4053,14 +4943,18 @@ class RsfRecording:
         records = {r["index"]: r for r in self.stimulation_records()}
         scales = self.stimulus_full_scales()
         wavelengths = self.stimulus_wavelengths()
+        calibrations = self.stimulus_calibrations()
         noted = self._noted_positions()
         runs: list[list[tuple]] = []
         for channel in channels:
+            curve = (calibrations.get(channel["id"]) or {}).get("power_curve")
+            curve_key = None if curve is None else tuple((p[0], p[1]) for p in curve)
             group = (
                 channel["index"],
                 channel["kind"],
                 wavelengths[channel["id"]]["value"],
                 scales[channel["id"]]["value"],
+                curve_key,
             )
             if runs and runs[-1][0][0] == group:
                 runs[-1].append((group, channel))
@@ -4068,12 +4962,14 @@ class RsfRecording:
                 runs.append([(group, channel)])
         devices = []
         for run in runs:
-            (_, kind, wavelength, scale), _ = run[0]
+            (_, kind, wavelength, scale, curve_key), _ = run[0]
             members = [channel for _, channel in run]
             extra = {} if medium is None else {"medium": medium}
             if kind == "light":
                 if wavelength is not None:
                     extra["wavelength"] = float(wavelength)
+                if curve_key is not None:
+                    extra["power_curve"] = curve_key
                 # what the record states itself; a calibration version's position wins
                 stated = _spot_frame(
                     records[run[0][0][0]],
@@ -4210,8 +5106,11 @@ class RsfRecording:
         )
         run = Run(t0=t0, duration=length * dt, potential=potential)
 
-        if _complete(os.path.join(self.path, "ground_truth", "spikes.zarr")):
-            ids, samples = self._sorting()
+        if _complete(
+            os.path.join(self.path, "ground_truth", "spikes.zarr"),
+            storage=self._storage,
+        ):
+            _, ids, samples, _ = self._sorting()
             keep = (samples >= start) & (samples < start + length)
             run = run.add_spikes(ids[keep], (samples[keep] - start) * dt)
 
@@ -4279,41 +5178,55 @@ class RsfRecording:
         except KeyError as e:
             raise KeyError(f"{e.args[0]!r} is not a channel of {self.path}") from None
 
-    def _sorting(self, sorting: str | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """``(unit ids, frames)`` of the ground-truth spikes or of a sorting, ordered by frame."""
-        if sorting is None:
-            relative = "ground_truth/spikes.zarr"
-        else:
-            stores = self.sortings()
-            named = [
-                s
-                for s in stores
-                if sorting in (s, s.removesuffix(".zarr"))
-                or os.path.basename(s) in (sorting, f"{sorting}.zarr")
-            ]
-            if len(named) != 1:
-                which = "matches several" if named else "is none"
-                raise Missing(
-                    f"{sorting!r} {which} of the sortings of {self.path}: {stores}"
-                )
-            relative = named[0]
+    def _sorting_path(self, sorting: str | Sorting) -> str:
+        """The path of one of :meth:`sortings`, given as a :class:`Sorting`, its path, or a
+        name that is unambiguous."""
+        if isinstance(sorting, Sorting):
+            sorting = sorting.path
+        paths = [s.path for s in self.sortings()]
+        named = [
+            p
+            for p in paths
+            if sorting in (p, p.removesuffix(".zarr"))
+            or os.path.basename(p) in (sorting, f"{sorting}.zarr")
+        ]
+        if len(named) != 1:
+            which = "matches several" if named else "is none"
+            raise Missing(
+                f"{sorting!r} {which} of the sortings of {self.path}: {paths}"
+            )
+        return named[0]
+
+    def _sorting(
+        self, relative: str = "ground_truth/spikes.zarr"
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str | None]:
+        """``(units, unit id per event, frames, space)`` of a sorting-layout store, the events
+        ordered by frame."""
         store = os.path.join(self.path, relative)
-        if not _complete(store):
+        if not _complete(store, storage=self._storage):
             raise Missing(f"{self.path} stores no finished {relative}")
-        sorting = _zarr().open_group(store, mode="r")
-        units = np.asarray(_read(sorting, "unit_ids"))
-        sample_index = np.asarray(_read(sorting, "spikes/sample_index"), dtype=np.int64)
-        unit_index = np.asarray(_read(sorting, "spikes/unit_index"), dtype=np.int64)
+        group = _open_group(store, storage=self._storage)
+        units = _ids_array(_read(group, "unit_ids"))
+        sample_index = np.asarray(_read(group, "spikes/sample_index"), dtype=np.int64)
+        unit_index = np.asarray(_read(group, "spikes/unit_index"), dtype=np.int64)
         order = np.argsort(sample_index, kind="stable")
-        return _ids_array(units[unit_index[order]]), sample_index[order]
+        record = (
+            _read_node(store, storage=self._storage).get("annotations") or {}
+        ).get(RECORD_KEY) or {}
+        return (
+            units,
+            units[unit_index[order]],
+            sample_index[order],
+            _string(record.get("space")),
+        )
 
     def _truth_series(self, name: str, start: int, length: int) -> Series | None:
         from livn.run import Series
 
         store = os.path.join(self.path, "ground_truth", f"{name}.zarr")
-        if not _complete(store):
+        if not _complete(store, storage=self._storage):
             return None
-        truth = _zarr().open_group(store, mode="r")
+        truth = _open_group(store, storage=self._storage)
         ids = [str(k) for k in _read(truth, "channel_ids")]
         sections = None
         if _has(truth, "properties/section"):
@@ -4331,9 +5244,10 @@ class RsfRecording:
         )
 
 
-def _window(start, length, n: int) -> tuple[int, int]:
+def _window(start, length, n: int | None) -> tuple[int, int]:
+    """``(start, length)`` checked against ``n`` frames (``None``: unknown, unbounded)."""
     start, length = int(start), int(length)
-    if start < 0 or length < 0 or start + length > n:
+    if start < 0 or length < 0 or (n is not None and start + length > n):
         raise IndexError(f"the window [{start}, {start + length}) is outside 0..{n}")
     return start, length
 
@@ -4411,12 +5325,27 @@ def preparations(recordings) -> dict[tuple[str | None, str], list[RsfRecording]]
     return {key: sorted(group, key=order) for key, group in out.items()}
 
 
+def _merged_labels(epochs) -> dict:
+    """The epochs' labels merged from the widest span in (an inner epoch overrides)."""
+    out: dict = {}
+    for epoch in sorted(
+        epochs,
+        key=lambda e: (
+            -(math.inf if e["end_frame"] is None else e["end_frame"] - e["frame"]),
+            e["frame"],
+        ),
+    ):
+        out.update(epoch.get("labels") or {})
+    return out
+
+
 def join_epochs(recordings) -> list[dict]:
     """The epochs of several sessions joined by ``item``: one run that spans sessions
     (the days of a preparation, the members of a group) is one entry, ``{"item", "kind",
-    "text", "parent", "origin", "sessions": [{"recording_id", "frame", "end_frame",
-    "programs", "open"}]}``, sessions in the order given. ``kind``, ``text``, ``parent``
-    and ``origin`` are those of the first session that has the epoch."""
+    "text", "parent", "origin", "labels", "sessions": [{"recording_id", "frame",
+    "end_frame", "programs", "open"}]}``, sessions in the order given. ``kind``, ``text``,
+    ``parent``, ``origin`` and ``labels`` are those of the first session that has the
+    epoch."""
     joined: dict[str, dict] = {}
     for recording in recordings:
         recording_id = recording.record.get("recording_id")
@@ -4429,6 +5358,7 @@ def join_epochs(recordings) -> list[dict]:
                     "text": epoch["text"],
                     "parent": epoch["parent"],
                     "origin": epoch["origin"],
+                    "labels": epoch["labels"],
                     "sessions": [],
                 },
             )
@@ -4467,16 +5397,221 @@ def _has(group, name: str) -> bool:
     return group.get(name) is not None
 
 
-def _read_node(directory: str) -> dict:
+def _read_node(directory: str, storage: Storage | None = None) -> dict:
     node_path = os.path.join(directory, "zarr.json")
-    if not os.path.isfile(node_path):
+    if not _isfile(node_path, storage):
         return {}
-    with open(node_path, encoding="utf-8") as f:
+    with _open_text(node_path, storage) as f:
         return json.load(f).get("attributes") or {}
 
 
-def _complete(store: str) -> bool:
-    return bool(_read_node(os.path.join(store, RSF)).get("finished_at"))
+# A hidden marker in a session folder listing the chunks removed after upload
+_OFFLOAD_MARKER = re.compile(r"\.[A-Za-z0-9][A-Za-z0-9_-]*-offloaded\.json")
+
+
+def _local(storage) -> bool:
+    return storage is None or isinstance(storage, LocalStorage)
+
+
+def _key(path: str) -> str:
+    return path.replace(os.sep, "/")
+
+
+def _read_bytes(storage: Storage, key: str) -> bytes:
+    data = storage.read(key)
+    if data is None:
+        raise FileNotFoundError(key)
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    return b"".join(data)
+
+
+def _list_names(storage: Storage, key: str) -> list[str]:
+    try:
+        items = storage.list(key, recursive=False)
+    except TypeError:
+        items = storage.list(key)
+    return sorted(
+        (item[0] if isinstance(item, tuple) else item).rstrip("/") for item in items
+    )
+
+
+def _isfile(path: str, storage: Storage | None = None) -> bool:
+    if _local(storage):
+        return os.path.isfile(path)
+    return storage.exists(_key(path))
+
+
+def _isdir(path: str, storage: Storage | None = None) -> bool:
+    if _local(storage):
+        return os.path.isdir(path)
+    return bool(_list_names(storage, _key(path)))
+
+
+def _listdir(path: str, storage: Storage | None = None) -> list[str]:
+    if _local(storage):
+        return os.listdir(path)
+    return _list_names(storage, _key(path))
+
+
+def _open_text(path: str, storage: Storage | None = None):
+    if _local(storage):
+        return open(path, encoding="utf-8")
+    return io.StringIO(_read_bytes(storage, _key(path)).decode("utf-8"))
+
+
+def _open_group(path: str, storage: Storage | None = None):
+    """A zarr group opened read-only, from a folder or through a storage."""
+    zarr = _zarr()
+    if _local(storage):
+        return zarr.open_group(path, mode="r")
+    return zarr.open_group(_zarr_store(storage, _key(path)), mode="r")
+
+
+def _zarr_store(storage: Storage, root: str):
+    """A read-only zarr store over a :class:`Storage`, rooted at ``root``."""
+    global _StorageStore
+    if _StorageStore is None:
+        from zarr.abc.store import Store
+        from zarr.core.buffer import default_buffer_prototype
+
+        class StorageStore(Store):
+            supports_writes = supports_deletes = supports_partial_writes = False
+            supports_listing = True
+
+            def __init__(self, storage, root):
+                super().__init__(read_only=True)
+                self.storage, self.root = storage, root.rstrip("/")
+
+            def _at(self, key: str) -> str:
+                return f"{self.root}/{key}" if self.root else key
+
+            def __eq__(self, other):
+                return (
+                    isinstance(other, StorageStore)
+                    and other.storage is self.storage
+                    and other.root == self.root
+                )
+
+            async def get(self, key, prototype=None, byte_range=None):
+                try:
+                    data = _read_bytes(self.storage, self._at(key))
+                except FileNotFoundError:
+                    return None
+                start, stop = 0, len(data)
+                if isinstance(byte_range, tuple):
+                    start, stop = byte_range[0] or 0, byte_range[1] or len(data)
+                elif hasattr(byte_range, "suffix"):
+                    start = max(0, len(data) - byte_range.suffix)
+                elif hasattr(byte_range, "offset"):
+                    start = byte_range.offset
+                elif byte_range is not None:
+                    start, stop = byte_range.start, byte_range.end
+                prototype = prototype or default_buffer_prototype()
+                return prototype.buffer.from_bytes(data[start:stop])
+
+            async def get_partial_values(self, prototype, key_ranges):
+                return [await self.get(k, prototype, r) for k, r in key_ranges]
+
+            async def exists(self, key):
+                return self.storage.exists(self._at(key))
+
+            async def set(self, key, value):
+                raise NotImplementedError("a storage is read-only")
+
+            async def delete(self, key):
+                raise NotImplementedError("a storage is read-only")
+
+            async def set_partial_values(self, key_start_values):
+                raise NotImplementedError("a storage is read-only")
+
+            async def list(self):
+                async for key in self.list_prefix(""):
+                    yield key
+
+            async def list_prefix(self, prefix):
+                pending = [prefix.rstrip("/")]
+                while pending:
+                    folder = pending.pop()
+                    for name in _list_names(self.storage, self._at(folder)):
+                        key = f"{folder}/{name}" if folder else name
+                        if self.storage.exists(self._at(key)):
+                            yield key
+                        else:
+                            pending.append(key)
+
+            async def list_dir(self, prefix):
+                for name in _list_names(self.storage, self._at(prefix.rstrip("/"))):
+                    yield name
+
+        _StorageStore = StorageStore
+    return _StorageStore(storage, root)
+
+
+_StorageStore = None
+
+
+def _offload_marker(session: str, storage: Storage | None = None) -> dict | None:
+    """A hidden ``.<name>-offloaded.json`` beside ``traces.zarr``: the chunks removed locally
+    after upload (``removed``, key to size) and the copy holding them (``store_url``)."""
+    try:
+        names = _listdir(session, storage)
+    except OSError:
+        return None
+    for name in sorted(names):
+        if _OFFLOAD_MARKER.fullmatch(name):
+            marker = _json_file(os.path.join(session, name), storage)
+            if isinstance(marker, Mapping) and isinstance(
+                marker.get("removed"), Mapping
+            ):
+                return dict(marker)
+    return None
+
+
+def _complete(store: str, storage: Storage | None = None) -> bool:
+    return bool(_read_node(os.path.join(store, RSF), storage).get("finished_at"))
+
+
+def _omissions(path: str, storage: Storage | None = None) -> list[dict]:
+    """The entries of a copy's ``omitted.json``, ``[{"path", "at", "author"}]``."""
+    entries = _json_file(path, storage)
+    if not isinstance(entries, list):
+        return []
+    return [
+        dict(e)
+        for e in entries
+        if isinstance(e, Mapping) and isinstance(e.get("path"), str)
+    ]
+
+
+def _removed_stores(notes: str, storage: Storage | None = None) -> set[str]:
+    """The ``store_id`` of every store a written removal (``notes/store/``) retires."""
+    folder = os.path.join(notes, "store")
+    if not _isdir(folder, storage):
+        return set()
+    removed = set()
+    for name in _listdir(folder, storage):
+        if not _NOTE_KEY.fullmatch(name):
+            continue
+        version = _json_file(os.path.join(folder, name), storage)
+        if (
+            isinstance(version, Mapping)
+            and version.get("removed") is True
+            and isinstance(version.get("item"), str)
+            and HEX_ITEM.fullmatch(version["item"])
+        ):
+            removed.add(version["item"])
+    return removed
+
+
+def _extract_role(record: Mapping) -> str | None:
+    """The role of the last stage of a sorting store's rows, when they agree on one."""
+    roles = {
+        stages[-1].get("role")
+        for stages in (record.get("rows") or {}).values()
+        if isinstance(stages, list) and stages and isinstance(stages[-1], Mapping)
+    }
+    return roles.pop() if len(roles) == 1 else None
 
 
 def _ids_array(ids) -> np.ndarray:
@@ -4490,13 +5625,16 @@ def _ids_array(ids) -> np.ndarray:
 
 
 def _read_operator(
-    path: str, ext_path: str | None = None, max_current_uA: float | None = None
+    path: str,
+    ext_path: str | None = None,
+    max_current_uA: float | None = None,
+    storage: Storage | None = None,
 ):
     from livn.io import MEA, ComposedIO, Medium, PointSource
 
-    if not os.path.isfile(path):
+    if not _isfile(path, storage):
         return None
-    with open(path, encoding="utf-8") as f:
+    with _open_text(path, storage) as f:
         document = json.load(f)
     if (
         document.get("kind") not in (POINT_SOURCE, LIVN_IO)
@@ -4507,8 +5645,8 @@ def _read_operator(
     if not all(isinstance(row[0], int) for row in coordinates):
         return None  # livn's MEA numbers its electrodes
     livn = document.get("livn")
-    if livn is None and ext_path is not None and os.path.isfile(ext_path):
-        with open(ext_path, encoding="utf-8") as f:
+    if livn is None and ext_path is not None and _isfile(ext_path, storage):
+        with _open_text(ext_path, storage) as f:
             livn = json.load(f)
     transfers = []
     recording = stimulating = None
@@ -4555,11 +5693,11 @@ def _read_operator(
     return ComposedIO(None, [mea, *transfers], medium=medium)
 
 
-def _json_file(path: str):
-    if not os.path.isfile(path):
+def _json_file(path: str, storage: Storage | None = None):
+    if not _isfile(path, storage):
         return None
     try:
-        with open(path, encoding="utf-8") as f:
+        with _open_text(path, storage) as f:
             return json.load(f)
     except (OSError, ValueError):
         return None
@@ -4832,18 +5970,20 @@ _NOTE_MEMBERS = {
 
 
 def _read_notes(
-    directory: str, kinds: Sequence[str] = NOTE_KINDS
+    directory: str,
+    kinds: Sequence[str] = NOTE_KINDS,
+    storage: Storage | None = None,
 ) -> dict[str, dict[str, list[tuple]]]:
     out: dict[str, dict[str, list[tuple]]] = {}
     for kind in kinds:
         folder = os.path.join(directory, kind)
-        if not os.path.isdir(folder):
+        if not _isdir(folder, storage):
             continue
-        for name in os.listdir(folder):
+        for name in _listdir(folder, storage):
             if not _NOTE_KEY.fullmatch(name):
                 continue
             try:
-                with open(os.path.join(folder, name), encoding="utf-8") as f:
+                with _open_text(os.path.join(folder, name), storage) as f:
                     version = json.load(f)
                 if not isinstance(version, dict) or any(
                     not isinstance(version.get(m), t) for m, t in _NOTE_MEMBERS.items()
@@ -4901,6 +6041,8 @@ def _epoch(version: dict) -> bool:
         or not all(isinstance(p, int) and not isinstance(p, bool) for p in programs)
     ):
         return False
+    if "labels" in version and not isinstance(version["labels"], dict):
+        return False
     return version["origin"] is None or isinstance(version["origin"], dict)
 
 
@@ -4909,6 +6051,32 @@ def _latency(value) -> float | None:
     if not _number(value) or not math.isfinite(value) or value < 0:
         return None
     return float(value)
+
+
+def _power_curve(value) -> list[list[float]] | None:
+    """A calibration's piecewise-linear ``[[level, value], ...]`` curve, or ``None``."""
+    if not isinstance(value, list) or len(value) < 2:
+        return None
+    out: list[list[float]] = []
+    prev_level = -math.inf
+    prev_val = 0.0
+    for point in value:
+        if not isinstance(point, list) or len(point) != 2:
+            return None
+        level, val = point
+        if (
+            not _number(level)
+            or not _number(val)
+            or not math.isfinite(level)
+            or not math.isfinite(val)
+        ):
+            return None
+        level, val = float(level), float(val)
+        if level < 0.0 or level > 1.0 or level <= prev_level or val < prev_val:
+            return None
+        out.append([level, val])
+        prev_level, prev_val = level, val
+    return out
 
 
 def _calibration(version: dict) -> bool:
@@ -4928,6 +6096,7 @@ def _calibration(version: dict) -> bool:
         return (
             _wavelength(version.get("wavelength_nm")) is not None
             or _latency(version.get("latency_ms")) is not None
+            or _power_curve(version.get("power_curve")) is not None
         )
     return _number(value) and value > 0
 

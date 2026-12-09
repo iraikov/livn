@@ -7,11 +7,14 @@ pytest.importorskip("jax")
 pytest.importorskip("optax")
 pytest.importorskip("optimistix")
 
+import equinox as eqx
+import jax
 import jax.numpy as jnp
 import optax
 import optimistix as optx
 from test_fit_loop import _model, _quadratic, _Tree
 
+from livn.io.optical import _USES_JAX
 from livn.optimization import losses
 from livn.optimization.fit import _prior_call, fit, stack
 from livn.optimization.train import Best, History, NaNGuard
@@ -407,3 +410,130 @@ def test_best_tracks_each_problem_of_a_batched_optimistix_fit():
     seen = result.history["loss"][:, :-1]
     np.testing.assert_allclose(best.loss, seen.min(axis=1), rtol=1e-6)
     np.testing.assert_array_equal(best.step, seen.argmin(axis=1))
+
+
+class _EnergyModel(eqx.Module):
+    theta: dict[str, jax.Array]
+
+    def __call__(self, target):
+        loss = jnp.sum((self.theta["a"] - target) ** 2) + jnp.sum(
+            (self.theta["b"] - target) ** 2
+        )
+        return loss, {"a": self.theta["a"]}
+
+
+def test_fit_supports_loss_none_and_freeze_for_grouped_models():
+    m = _EnergyModel(theta={"a": jnp.array(3.0), "b": jnp.array(-2.0)})
+    opt = {"a": optax.adam(0.3), "b": optax.adam(0.3)}
+    tr = {"a": "identity", "b": "identity"}
+
+    result = fit(
+        m,
+        data=jnp.array(1.0),
+        params=lambda mod: mod.theta,
+        freeze=("b",),
+        transform=tr,
+        optimizer=opt,
+        steps=40,
+    )
+    assert set(result.theta) == {"a"}
+    assert float(result.model.theta["b"]) == -2.0
+    assert abs(float(result.model.theta["a"]) - 1.0) < 0.2
+    assert "a" in result.history["aux"]
+
+    with pytest.raises(KeyError, match="unknown parameter groups"):
+        fit(
+            m,
+            data=jnp.array(1.0),
+            params=lambda mod: mod.theta,
+            freeze=("typo",),
+            steps=1,
+        )
+
+    with pytest.raises(ValueError, match="every parameter group"):
+        fit(
+            m,
+            data=jnp.array(1.0),
+            params=lambda mod: mod.theta,
+            freeze=("a", "b"),
+            steps=1,
+        )
+
+    with pytest.raises(ValueError, match="grouped params"):
+        fit(_model(3.0), _quadratic, data=jnp.array([1.0]), freeze=("x",), steps=1)
+
+
+@pytest.mark.skipif(not _USES_JAX, reason="the optical pytree needs a jax backend")
+def test_fit_objective_on_diffrax_env_directly():
+    from livn.backend.diffrax import Env
+    from livn.io import GaussianProfile, Medium, PatternedLight
+    from livn.models.glif import GLIF
+    from livn.system import Monolayer
+
+    system = Monolayer(
+        total_cells=3,
+        area_kwargs={"x_range": (0.0, 200.0), "y_range": (0.0, 200.0)},
+        connectivity={"sigma": 40.0, "mean_degree": {"default": 0.0}},
+        seed=1,
+    )
+    spots = np.array([[0, 0.0, 0.0, 50.0], [1, 200.0, 0.0, 50.0]])
+    io = PatternedLight(
+        spots,
+        irradiance=jnp.array([1.0, 2.0]),
+        medium=Medium(optical=GaussianProfile(width=120.0)),
+    )
+    env = Env(
+        system,
+        model=GLIF(level=4, mechanism="escape", params={"bias": jnp.zeros(3)}),
+        io=io,
+    ).init()
+
+    coords = env.stimulus_coordinates()
+    target_bias = jnp.array([1.5, -0.5, 0.5])
+    target_gain = jnp.full((2, 3), 2.5)
+
+    def obj(e, batch):
+        g = e.io.cell_induction(coords)
+        return jnp.sum((e.module.bias - batch["bias"]) ** 2) + jnp.sum(
+            (g - batch["gain"]) ** 2
+        )
+
+    res = fit(
+        env,
+        objective=obj,
+        data={"bias": target_bias, "gain": target_gain},
+        params={
+            "bias": lambda e: e.module.bias,
+            "irradiance": lambda e: e.io.irradiance,
+            "width": lambda e: e.io.medium.optical.width,
+        },
+        transform={"irradiance": "log", "width": (30.0, 400.0)},
+        freeze=("width",),
+        optimizer={"bias": optax.adam(0.3), "irradiance": optax.adam(0.2)},
+        steps=40,
+    )
+    assert isinstance(res.model, Env)
+    assert float(res.history["loss"][-1]) < float(res.history["loss"][0])
+    np.testing.assert_allclose(np.asarray(res.model.module.bias), target_bias, atol=0.2)
+    assert float(res.model.io.medium.optical.width) == 120.0
+
+
+def test_fit_accepts_a_non_callable_pytree_with_a_positional_loss():
+    plain = fit(
+        {"w": jnp.array(3.0)},
+        lambda m, b: jnp.sum((m["w"] - b) ** 2),
+        data=jnp.array(1.0),
+        optimizer=optax.adam(0.3),
+        steps=45,
+    )
+    assert abs(float(plain.model["w"]) - 1.0) < 0.2
+
+
+def test_fit_refuses_both_a_loss_and_an_objective():
+    with pytest.raises(ValueError, match="not both"):
+        fit(
+            _model(1.0),
+            _quadratic,
+            objective=lambda m, b: jnp.array(0.0),
+            steps=1,
+        )

@@ -48,6 +48,7 @@ See the [worked example](/examples/fitting) for a runnable version.
 | `mesh` | see [Meshes](#meshes-and-multiple-nodes) |
 | `key` | PRNG key; the model gets `key=fold_in(key, step)` and must take a `key` keyword |
 | `jit` | compile the step; `False` to debug the objective |
+| `accept` | `accept(value, aux, grads) -> bool`, traced in the step (per problem when batched); false drops the update (`stepped` is `False`). Not for optimistix |
 
 `Fit` carries `.model`, `.theta` (constrained; `{group: value}` for groups), `.history`, `.state` and `.best` (the `Best` callback you passed, else `None`), and for batched fits `.problem(i)`. See [History](#history) for what `.history` holds.
 
@@ -55,7 +56,15 @@ See the [worked example](/examples/fitting) for a runnable version.
 
 `livn.optimization.data.windows(recording, context=..., batch_size=...)` returns `Windows` which are step-addressed batches for `data=`, each a `Window`. 
 
-A `Window` provides `window.context` `(B, T, C)`, `window.prediction` (with `prediction > 0`), `window.spikes` (with `spikes=True`), `window.inputs` (with `inputs=True`, the recording's delivered stimulus, `Recording.inputs`, strided to the window's rate), `window.channel_mask`, `window.recording`, `window.segment` and `window.start`:
+A `Window` provides `window.context` `(B, T, C)` and `window.prediction` (with `"trace"` in `include`, the default; `prediction` only with `prediction > 0`), `window.spikes` and `window.unit_mask` (with `"spikes"` in `include`), `window.inputs` (with `"inputs"` in `include`, the recording's delivered stimulus, `Recording.inputs`, strided to the window's rate), `window.channel_mask`, `window.recording`, `window.segment` and `window.start`:
+
+`window.spikes` are the recording's ground truth by default. Use `sorting=` to select a path or name (see all available [options](/guide/advanced/recording-sessions#sorting-stores)).
+
+```python
+from livn.optimization.data import LIVE, windows
+
+data = windows(recordings, context=50.0, batch_size=32, include=("trace", "spikes"), sorting=LIVE)
+```
 
 ```python
 def loss(model, window, key):
@@ -63,6 +72,12 @@ def loss(model, window, key):
     pred = env.potential_recording(model.recording, window.replace(membrane_currents_uA=out), key)
     return mse(pred, window.context)
 ```
+
+For a chronological holdout within a segment, pass native frame intervals keyed by (recording index, segment index). For example, use `frame_intervals={(0, 0): [(0, cut)]}` for training and `frame_intervals={(0, 0): [(cut, end)]}` for validation. The context, gap and prediction must fit inside one interval and one valid span. Preprocessing pads at the boundary. The restriction also applies to custom starts and fitted normalisation statistics.
+
+`Windows.map(transform)` returns a new lazy pipeline that transforms each batch. Transforms must be pure and preserve the leading batch axis. `split_inputs(inputs, context_samples, gap_samples=0)` returns aligned past/future slices without resampling; note that lengths here are sample counts, not durations.
+
+With `include=("counts", "inputs")`, `Window.counts` holds integer counts on the `fs` grid across context, gap and prediction. Bins are half-open and count every stored event before the `max_spikes` event-time capacity limit. `Windows.unit_ids` defines column order and `Window.unit_mask` distinguishes absent units from observed zeros.
 
 ## Parameters
 
@@ -89,6 +104,8 @@ fit(
                "medium": group_chain(1e-3, trust_region=0.05)},
 )
 ```
+
+Plain `fit` continues to train inexact Python scalars by default. Use `params=select(model, arrays_only=True, exclude=lambda m: m.buffers)` to build a boolean parameter mask that excludes both Python scalar settings and the chosen buffer leaves, removing optimizer state and weight decay too. 
 
 ## Transforms
 
@@ -162,12 +179,29 @@ for i in range(len(cells)):
 - `Every(n, fn)`: host evaluations on `Run`s
 - `EarlyStopping(monitor, patience, min_delta, min_rel_delta, stop_below, restore_best)`: stops when `monitor` (a key of the step metrics or of the aux, or a dotted path such as `"aux.mse"`) has not improved by `min_delta` and by the fraction `min_rel_delta` of the best for `patience` steps, or at once when it is at or below `stop_below`
 - `NaNGuard(on=("loss", "grad"))`: stops on a non-finite loss (`"loss"`) or gradient norm (`"grad"`; NaN gradient entries are left out of the norm, so this is an infinite one) and leaves the last good state as the checkpoint. `"nan_grad"` also stops on any NaN gradient entry; without it the steps that had one are counted in `nan_grad_steps`, as an optimizer with `optax.zero_nans` goes on through them
-- `Best`: best-so-far on the host, over every evaluated point; pass one and it is `Fit.best`
+- `Best(monitor, on_improve, validate)`: best-so-far on the host, over every evaluated point; pass one and it is `Fit.best`. `on_improve(step, value, state)` runs at each new best
+- `Validate(fn, every, start=True)`: calls `fn(state) -> dict` on the host (at start and every `every` steps) and puts it in `metrics["validation"]`; list it before `Best`/`EarlyStopping`, which can then monitor `"validation.<key>"` (keeping the validated `state.raw`) and take `validate=` to start from its baseline
 - `JsonlLogger(path)` and `History`
 
 A callback is any object with `on_fit_start(state)`, `on_step_end(step, state, metrics) -> stop?` and `on_fit_end(state)`; `metrics` has `step`, `loss`, `raw` (the evaluated point), `aux`, `grad_norm`, `nan_grads`, `stepped` and `batched`.
 
-`EqxCheckpointer(dir, every, keep)` writes `(theta, opt_state, step, key)` atomically plus a JSON manifest. `fit(..., checkpoint=dir)` resumes from the latest checkpoint and runs to `steps` in total; pipelines are addressed by step, so they resume with no iterator state.
+`EqxCheckpointer(dir, every, keep)` writes `(theta, opt_state, step, key)` atomically plus a JSON manifest. `fit(..., checkpoint=dir)` resumes from the latest checkpoint and runs to `steps` in total; pipelines are addressed by step, so they resume with no iterator state. A callback's `state_dict()` / `load_state_dict(d)` travel in the manifest under `callbacks` (`Best`, `EarlyStopping`, `NaNGuard`, `Validate`); a resumed fit reloads them instead of resetting. `Best.raw` is not stored and is `None` after a resume until it improves.
+
+## Exporting a fitted model
+
+Training checkpoints above resume optimization. For a standalone model artifact, use:
+
+```python
+from livn.optimization.checkpoint import save_model, load_model
+
+architecture = {"model": "my_model", "version": 1, "width": 32}
+save_model("model.npz", result.model, {"training_data": "dataset-id"},
+           architecture=architecture)
+restored, metadata = load_model("model.npz", like=template,
+                                architecture=architecture)
+```
+
+`template` is constructed with trusted code so the artifacts only contain numeric leaves (including typed PRNG keys) and JSON. Loading checks structure, static fields, shapes, dtypes and per-leaf checksums. The optional architecture contract is compared exactly. Function bodies are not fingerprinted automatically so increment your architecture version when behaviour changes.
 
 ## Meshes and multiple nodes
 
