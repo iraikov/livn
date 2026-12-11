@@ -1,0 +1,193 @@
+"""
+Linear readouts from responses to targets, with block cross-validated ridge.
+
+Responses and targets are standardized on the training rows; the ridge
+penalty is chosen on block-grouped folds of the training rows, separately for
+each representation; R^2 is measured on the test rows.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .validation import BlockKFold
+
+DEFAULT_ALPHAS = tuple(float(a) for a in np.logspace(-3, 3, 13))
+
+
+def _as_2d(y: np.ndarray) -> np.ndarray:
+    y = np.asarray(y, dtype=float)
+    return y[:, None] if y.ndim == 1 else y
+
+
+def _standardizer(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    mean = a.mean(axis=0)
+    scale = a.std(axis=0)
+    return mean, np.where(scale > 0.0, scale, 1.0)
+
+
+def r2(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
+    """Coefficient of determination per output column."""
+    y, pred = _as_2d(y), _as_2d(pred)
+    ss_res = ((y - pred) ** 2).sum(axis=0)
+    ss_tot = ((y - y.mean(axis=0)) ** 2).sum(axis=0)
+    return 1.0 - ss_res / np.where(ss_tot > 0.0, ss_tot, np.finfo(float).tiny)
+
+
+@dataclass
+class LinearFit:
+    """A fitted readout ``y = z W + c`` in the original units of ``z`` and ``y``."""
+
+    alpha: float
+    coef: np.ndarray
+    intercept: np.ndarray
+    cv_loss: dict[float, float]
+
+    def predict(self, z: np.ndarray) -> np.ndarray:
+        return np.asarray(z, dtype=float) @ self.coef + self.intercept
+
+
+@dataclass
+class ReadoutResult:
+    """Ground-truth and surrogate readouts of one target.
+
+    Arrays have one entry per target output.
+
+    Attributes:
+        r2_gt: Test R^2 of the readout from the ground-truth responses.
+        r2_sur: Test R^2 of the readout from the surrogate responses.
+        retention: ``r2_sur / r2_gt``; NaN where ``r2_gt <= 0``.
+        feasible: ``r2_gt`` reaches the feasibility cut-off.
+        alpha_gt, alpha_sur: Chosen ridge penalties.
+        y_gt, y_sur: Readout predictions on every row, shape ``(N, K)``.
+    """
+
+    r2_gt: np.ndarray
+    r2_sur: np.ndarray
+    retention: np.ndarray
+    feasible: np.ndarray
+    alpha_gt: float
+    alpha_sur: float
+    y_gt: np.ndarray
+    y_sur: np.ndarray
+
+
+class Readout:
+    """Ridge readout with standardization and block cross-validated penalty.
+
+    Args:
+        alphas: Candidate ridge penalties (on standardized data).
+        n_folds: Number of block folds over the training rows.
+        feasibility_cutoff: Minimum ground-truth R^2 for a feasible target.
+    """
+
+    def __init__(
+        self,
+        alphas: tuple[float, ...] = DEFAULT_ALPHAS,
+        n_folds: int = 3,
+        feasibility_cutoff: float = 0.1,
+    ) -> None:
+        self.alphas = tuple(float(a) for a in alphas)
+        self.n_folds = int(n_folds)
+        self.feasibility_cutoff = float(feasibility_cutoff)
+
+    def _solve(self, zs: np.ndarray, ys: np.ndarray, alpha: float) -> tuple:
+        """Ridge on centered copies of standardized ``zs``, ``ys``; returns (B, z0, y0)."""
+        z0, y0 = zs.mean(axis=0), ys.mean(axis=0)
+        zc, yc = zs - z0, ys - y0
+        gram = zc.T @ zc + alpha * np.eye(zc.shape[1])
+        return np.linalg.solve(gram, zc.T @ yc), z0, y0
+
+    def _fit_standardized(self, zs: np.ndarray, ys: np.ndarray, alpha: float) -> tuple:
+        return self._solve(zs, ys, alpha)
+
+    def fit(
+        self, z: np.ndarray, y: np.ndarray, block: np.ndarray, train_rows: np.ndarray
+    ) -> LinearFit:
+        """Choose the penalty on block folds of ``train_rows`` and fit on all of them.
+
+        Args:
+            z: Responses, shape ``(N, C)``.
+            y: Targets, shape ``(N,)`` or ``(N, K)``.
+            block: Block index of every row.
+            train_rows: Rows used for fitting and for choosing the penalty.
+        """
+        z, y = np.asarray(z, dtype=float), _as_2d(y)
+        zm, zsd = _standardizer(z[train_rows])
+        ym, ysd = _standardizer(y[train_rows])
+        zs, ys = (z - zm) / zsd, (y - ym) / ysd
+        folds = BlockKFold(block, train_rows, self.n_folds)
+        cv_loss = {}
+        for alpha in self.alphas:
+            losses = []
+            for fit_rows, val_rows in folds:
+                B, z0, y0 = self._fit_standardized(zs[fit_rows], ys[fit_rows], alpha)
+                pred = (zs[val_rows] - z0) @ B + y0
+                losses.append(float(np.mean((ys[val_rows] - pred) ** 2)))
+            cv_loss[alpha] = float(np.mean(losses))
+        alpha = min(cv_loss, key=lambda a: (cv_loss[a], a))
+        B, z0, y0 = self._fit_standardized(zs[train_rows], ys[train_rows], alpha)
+        coef = (B / zsd[:, None]) * ysd[None, :]
+        intercept = ym + (y0 - (z0 + zm / zsd) @ B) * ysd
+        return LinearFit(alpha=alpha, coef=coef, intercept=intercept, cv_loss=cv_loss)
+
+    def fit_pair(
+        self,
+        z_gt: np.ndarray,
+        z_sur: np.ndarray,
+        y: np.ndarray,
+        block: np.ndarray,
+        train_rows: np.ndarray,
+        test_rows: np.ndarray,
+    ) -> ReadoutResult:
+        """Fit and score the ground-truth and surrogate readouts of ``y``.
+
+        Each representation gets its own standardization and penalty.
+        """
+        y2 = _as_2d(y)
+        fit_gt = self.fit(z_gt, y2, block, train_rows)
+        fit_sur = self.fit(z_sur, y2, block, train_rows)
+        y_gt, y_sur = fit_gt.predict(z_gt), fit_sur.predict(z_sur)
+        r2_gt = r2(y2[test_rows], y_gt[test_rows])
+        r2_sur = r2(y2[test_rows], y_sur[test_rows])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            retention = np.where(r2_gt > 0.0, r2_sur / r2_gt, np.nan)
+        return ReadoutResult(
+            r2_gt=r2_gt,
+            r2_sur=r2_sur,
+            retention=retention,
+            feasible=r2_gt >= self.feasibility_cutoff,
+            alpha_gt=fit_gt.alpha,
+            alpha_sur=fit_sur.alpha,
+            y_gt=y_gt,
+            y_sur=y_sur,
+        )
+
+
+class ReducedRankReadout(Readout):
+    """Reduced-rank ridge readout shared across the K outputs of one task.
+
+    The ridge solution ``B`` (one shared penalty) is projected onto the ``rank``
+    leading right singular vectors ``V_r`` of the fitted values of the
+    ridge-augmented design ``[Z; sqrt(alpha) I] B``, giving ``B V_r V_r^T``
+    (Mukherjee and Zhu, 2011). With ``rank = K`` the projection is the
+    identity and the readout equals K independent ridge readouts with that
+    penalty. Outputs are standardized first, so each weighs equally.
+
+    Args:
+        rank: Rank of the shared readout.
+        alphas, n_folds, feasibility_cutoff: As for :class:`Readout`.
+    """
+
+    def __init__(self, rank: int = 3, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.rank = int(rank)
+
+    def _fit_standardized(self, zs: np.ndarray, ys: np.ndarray, alpha: float) -> tuple:
+        B, z0, y0 = self._solve(zs, ys, alpha)
+        if self.rank >= B.shape[1]:
+            return B, z0, y0
+        augmented = np.vstack([zs - z0, np.sqrt(alpha) * np.eye(zs.shape[1])]) @ B
+        _, _, vt = np.linalg.svd(augmented, full_matrices=False)
+        v = vt[: self.rank].T
+        return B @ v @ v.T, z0, y0

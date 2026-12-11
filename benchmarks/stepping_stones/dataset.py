@@ -1,0 +1,145 @@
+"""Ground-truth response datasets and their HDF5 storage."""
+
+import json
+import os
+from dataclasses import dataclass, field, fields
+
+import h5py
+import numpy as np
+
+from .stimulus import StimulusSet
+from .substrate import Substrate
+
+FORMAT_VERSION = 1
+_REQUIRED = ("X", "block", "train_mask", "z_gt")
+_OPTIONAL = ("counts", "actions", "onsets")
+
+
+def _frozen(a: np.ndarray | None) -> np.ndarray | None:
+    if a is None:
+        return None
+    a = np.array(a, copy=True)
+    a.setflags(write=False)
+    return a
+
+
+@dataclass(frozen=True, eq=False)
+class ResponseDataset:
+    """The stimuli of one dataset and the substrate's responses to them.
+
+    Arrays are copied and made read-only on construction.
+
+    Attributes:
+        X: Stimuli, shape ``(N, n)``.
+        block: Recording block of each stimulus, shape ``(N,)``.
+        train_mask: True for stimuli in training blocks.
+        z_gt: Ground-truth static responses, shape ``(N, C)``.
+        counts, actions, onsets: Time-resolved recordings, when the
+            substrate provides them.
+        header: Provenance: substrate, stimulus set, seeds and versions.
+    """
+
+    X: np.ndarray
+    block: np.ndarray
+    train_mask: np.ndarray
+    z_gt: np.ndarray
+    counts: np.ndarray | None = None
+    actions: np.ndarray | None = None
+    onsets: np.ndarray | None = None
+    header: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in _REQUIRED + _OPTIONAL:
+            object.__setattr__(self, name, _frozen(getattr(self, name)))
+        object.__setattr__(self, "header", json.loads(json.dumps(self.header)))
+        n = len(self.X)
+        for name in ("block", "train_mask", "z_gt"):
+            if len(getattr(self, name)) != n:
+                raise ValueError(
+                    f"{name} has {len(getattr(self, name))} rows, X has {n}"
+                )
+        if self.train_mask.dtype != bool:
+            raise ValueError("train_mask must be boolean")
+        if set(self.block[self.train_mask]) & set(self.block[~self.train_mask]):
+            raise ValueError("a block holds both training and test stimuli")
+
+    @property
+    def train_rows(self) -> np.ndarray:
+        return np.flatnonzero(self.train_mask)
+
+    @property
+    def test_rows(self) -> np.ndarray:
+        return np.flatnonzero(~self.train_mask)
+
+    @property
+    def dataset_id(self) -> str:
+        return str(self.header.get("dataset_id", "dataset"))
+
+    @classmethod
+    def from_substrate(
+        cls, substrate: Substrate, stimuli: StimulusSet, dataset_id: str | None = None
+    ) -> "ResponseDataset":
+        """Simulate every block of ``stimuli`` on ``substrate`` and collect the result."""
+        if substrate.n_inputs != stimuli.n:
+            raise ValueError(
+                f"substrate takes {substrate.n_inputs} inputs, stimuli have {stimuli.n}"
+            )
+        z = np.empty((stimuli.n_stimuli, substrate.n_channels))
+        for b in range(stimuli.n_blocks):
+            rows = stimuli.block_rows(b)
+            z[rows] = substrate.simulate(stimuli.X[rows], b).z
+        header = {
+            "dataset_id": dataset_id
+            or f"{substrate.describe()['kind']}-d{stimuli.seed}",
+            "substrate": substrate.describe(),
+            "stimuli": stimuli.describe(),
+        }
+        return cls(
+            X=stimuli.X,
+            block=stimuli.block,
+            train_mask=stimuli.train_mask,
+            z_gt=z,
+            header=header,
+        )
+
+    def save(self, path: str | os.PathLike) -> None:
+        """Write the dataset to one HDF5 file at ``path``.
+
+        The file is written under a temporary name and then renamed, so a
+        reader never sees a partly written file under the final name.
+        """
+        path = os.fspath(path)
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with h5py.File(tmp, "w") as f:
+            f.attrs["format_version"] = FORMAT_VERSION
+            f.attrs["header"] = json.dumps(self.header, sort_keys=True)
+            for name in _REQUIRED + _OPTIONAL:
+                value = getattr(self, name)
+                if value is not None:
+                    f.create_dataset(name, data=value)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike) -> "ResponseDataset":
+        """Read a dataset written by :meth:`save`."""
+        with h5py.File(os.fspath(path), "r") as f:
+            version = int(f.attrs["format_version"])
+            if version != FORMAT_VERSION:
+                raise ValueError(f"unsupported dataset format version {version}")
+            arrays = {name: f[name][()] for name in _REQUIRED + _OPTIONAL if name in f}
+            header = json.loads(f.attrs["header"])
+        return cls(**arrays, header=header)
+
+    def equals(self, other: "ResponseDataset") -> bool:
+        """True when every array (with dtype and shape) and the header agree."""
+        for fd in fields(self):
+            a, b = getattr(self, fd.name), getattr(other, fd.name)
+            if fd.name == "header":
+                if a != b:
+                    return False
+            elif a is None or b is None:
+                if a is not b:
+                    return False
+            elif a.dtype != b.dtype or a.shape != b.shape or not np.array_equal(a, b):
+                return False
+        return True
