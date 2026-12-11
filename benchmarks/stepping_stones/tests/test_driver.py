@@ -40,6 +40,9 @@ def test_end_to_end_and_resume(tmp_path):
     datasets = list((tmp_path / "data").glob("*.h5"))
     assert len(datasets) == 1
     assert ResponseDataset.load(datasets[0]).dataset_id == records[0].dataset
+    assert (tmp_path / "rpl" / "records.csv").exists()
+    figures = {f.name.split("_L")[-1] for f in (tmp_path / "figures").glob("*.png")}
+    assert {"2_readout.png", "5_readout.png", "5_lambda.png"} <= figures
     assert driver.run(driver.parse_args(argv)) == 0
     assert len(log.read()) == 4
     with open(log.path) as f:
@@ -51,8 +54,9 @@ def test_records_do_not_depend_on_level_order(tmp_path):
     b = ["--run-dir", str(tmp_path / "b"), *ARGS]
     i = b.index("--levels")
     b[i + 1 : i + 3] = ["5", "2"]
-    driver.run(driver.parse_args(a))
-    driver.run(driver.parse_args(b))
+    driver.run(driver.parse_args([*a, "--no-plots"]))
+    driver.run(driver.parse_args([*b, "--no-plots"]))
+    assert not (tmp_path / "a" / "figures").exists()
     ra = {
         r.key: r.to_dict() for r in RecordLog(tmp_path / "a/rpl/records.jsonl").read()
     }

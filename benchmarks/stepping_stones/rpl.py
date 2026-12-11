@@ -1,4 +1,5 @@
-"""Residual policy learning (RPL) evaluation of a surrogate on one target.
+"""
+Residual policy learning (RPL) evaluation of a surrogate on one target.
 
 The surrogate's readout gives a base prediction of the target. A small
 residual network, trained a few iterations per episode, corrects the base
@@ -22,6 +23,14 @@ How the evaluation is set up:
   infeasible.
 - Tasks with several outputs share one reduced-rank readout; each output
   keeps its own residual network.
+
+Each loop yields two integrals from the same residual training. The capped
+integral is the primary one: it credits the corrected prediction only up to
+the ground-truth readout's R^2 (the ceiling), and charges only the part of
+the correction needed to reach that level. A surrogate whose readout is
+already at the ceiling therefore scores 1, and none can score more than a
+surrogate identical to the ground truth. The raw integral credits R^2 up to
+1 and charges the whole correction; it is kept alongside.
 """
 
 import math
@@ -40,7 +49,8 @@ from .targets import TargetSpec
 
 
 class LambdaTracker:
-    """Dual-ascent update of the Lagrange multiplier over episodes.
+    """
+    Dual-ascent update of the Lagrange multiplier over episodes.
 
     After each episode, with reward ``P_t`` and mean squared correction
     ``KL_t``::
@@ -74,7 +84,17 @@ class LambdaTracker:
         self.history: list[dict] = []
 
     def step(self, episode: int, reward: float, kl: float) -> float:
-        """Update after one episode and return the new ``lambda``."""
+        """
+        Update the multiplier after one episode.
+
+        Args:
+            episode: Episode index, used as the time axis of the integral.
+            reward: Reward of the episode.
+            kl: Mean squared correction of the episode.
+
+        Returns:
+            The new ``lambda``.
+        """
         kl = float(kl)
         if self.kl_ema is None:
             self.kl_ema = kl
@@ -98,10 +118,17 @@ class LambdaTracker:
 
     @property
     def lambdas(self) -> np.ndarray:
+        """
+        The multiplier after every episode so far.
+        """
         return np.array([h["lambda_t"] for h in self.history])
 
     def summary(self) -> dict:
-        """Offloading integral, final and largest ``lambda``, and first positive episode."""
+        """
+        Offloading integral (trapezoid rule over episodes), final and
+        largest ``lambda``, and the first episode with a positive ``lambda``
+        (the number of episodes if there is none).
+        """
         values = self.lambdas
         if len(values) == 0:
             return {
@@ -130,15 +157,71 @@ def perfect_integral(
     lambda_alpha: float,
     kl_ema_beta: float,
 ) -> float:
-    """Offloading integral of a perfect base policy: reward ``reward`` and no correction."""
+    """
+    Offloading integral of a perfect base policy, one that earns ``reward``
+    in every episode with no correction. Dividing by it normalizes an
+    integral to [0, 1].
+
+    Args:
+        n_episodes: Number of episodes.
+        reward: Reward of the perfect policy in every episode.
+        kl_floor, lambda_alpha, kl_ema_beta: As for :class:`LambdaTracker`.
+    """
     tracker = LambdaTracker(0.0, kl_ema_beta, lambda_alpha, kl_floor)
     for episode in range(n_episodes):
         tracker.step(episode, reward, 0.0)
     return tracker.summary()["integral"]
 
 
+def needed_correction_scale(
+    y: np.ndarray,
+    base: np.ndarray,
+    correction: np.ndarray,
+    ceiling: np.ndarray,
+) -> np.ndarray:
+    """
+    Smallest fraction of each output's correction that reaches the capped R^2
+    of the full correction.
+
+    For output ``k``, let ``R^2(s)`` be the R^2 of ``base + s * correction``
+    against ``y``, and let the goal be ``min(R^2(1), ceiling)``. The result is
+    the smallest ``s`` in [0, 1] with ``R^2(s)`` at or above the goal. The
+    residual sum of squares is a convex quadratic in ``s``, so ``s`` is the
+    smaller root of that quadratic at the residual level of the goal, or 0
+    when the base alone already reaches the goal.
+
+    Args:
+        y: Targets, shape ``(N, K)``.
+        base: Base predictions, shape ``(N, K)``.
+        correction: Corrections of the base predictions, shape ``(N, K)``.
+        ceiling: Highest R^2 that is credited, one value per output.
+
+    Returns:
+        One scale in [0, 1] per output.
+    """
+    y, base, correction = (
+        np.asarray(a, dtype=float).reshape(len(a), -1) for a in (y, base, correction)
+    )
+    goal = np.minimum(r2(y, base + correction), np.asarray(ceiling, dtype=float))
+    scales = np.zeros(y.shape[1])
+    for k in range(y.shape[1]):
+        e = y[:, k] - base[:, k]
+        d = correction[:, k]
+        ss_tot = float(((y[:, k] - y[:, k].mean()) ** 2).sum())
+        bound = ss_tot * (1.0 - goal[k])
+        ee, ed, dd = float(e @ e), float(e @ d), float(d @ d)
+        if ee <= bound or dd == 0.0:
+            continue
+        # The root exists because R^2(1) reaches the goal; max() only absorbs
+        # rounding when the goal sits exactly at the quadratic's minimum.
+        disc = max(ed * ed - dd * (ee - bound), 0.0)
+        scales[k] = min(max((ed - math.sqrt(disc)) / dd, 0.0), 1.0)
+    return scales
+
+
 class ResidualPolicy:
-    """Small perceptron that learns a correction of the base prediction.
+    """
+    Small perceptron that learns a correction of the base prediction.
 
     Each episode runs ``iterations_per_episode`` more training iterations,
     continuing from the previous weights. The input is the base prediction
@@ -167,7 +250,11 @@ class ResidualPolicy:
         self._n_outputs = 1
 
     def fit_episode(self, base: np.ndarray, residuals: np.ndarray) -> None:
-        """Run one episode of training on ``(base, residuals)``."""
+        """
+        Run one episode of training on ``(base, residuals)``.
+
+        The input scaling is fixed by the first episode.
+        """
         base = np.asarray(base, dtype=float).reshape(len(base), -1)
         residuals = np.asarray(residuals, dtype=float)
         if self._scaler is None:
@@ -179,23 +266,31 @@ class ResidualPolicy:
             self._model.fit(self._scaler.transform(base), y)
 
     def predict(self, base: np.ndarray) -> np.ndarray:
-        """Correction for each row, shape ``(N, K)``; zeros before any training."""
+        """
+        Correction for each row, shape ``(N, K)``; zeros before any training.
+        """
         base = np.asarray(base, dtype=float).reshape(len(base), -1)
         if self._scaler is None:
             return np.zeros((len(base), self._n_outputs))
         return self._model.predict(self._scaler.transform(base)).reshape(len(base), -1)
 
     def kl_cost(self, base: np.ndarray) -> float:
-        """Mean squared correction over ``base``."""
+        """
+        Mean squared correction over ``base``.
+        """
         return float(np.mean(self.predict(base) ** 2))
 
 
 @dataclass
 class RPLRecord:
-    """Result of one RPL task: one target, one surrogate, one response variant.
+    """
+    Result of one RPL task: one target, one surrogate, one response variant.
 
     List-valued fields have one entry per target output. The base R^2 of the
-    RPL loop is the surrogate readout's R^2, ``r2_sur``.
+    RPL loop is the surrogate readout's R^2, ``r2_sur``. Fields ending in
+    ``_capped`` hold the primary metrics: retention at most 1, and the
+    integral that credits R^2 only up to ``r2_gt`` (see the module
+    description). The fields without the suffix hold the raw versions.
     """
 
     dataset: str
@@ -227,20 +322,39 @@ class RPLRecord:
     seed: int
     lambda_history: list[float] = field(default_factory=list)
     reward_history: list[float] = field(default_factory=list)
+    retention_capped: list[float] = field(default_factory=list)
+    integral_raw_capped: float = math.nan
+    integral_norm_capped: float = math.nan
+    control_zero_integral_norm_capped: float = math.nan
+    control_shuffled_integral_norm_capped: float = math.nan
+    lambda_history_capped: list[float] = field(default_factory=list)
 
     @property
     def key(self) -> tuple[str, str, str, str, str]:
+        """
+        Identity of the task, used to skip tasks that are already logged.
+        """
         return (self.dataset, self.surrogate, self.variant, self.family, self.target)
 
     @property
     def r2_base(self) -> list[float]:
+        """
+        R^2 of the base prediction, the same as ``r2_sur``.
+        """
         return self.r2_sur
 
     def to_dict(self) -> dict:
+        """
+        The record as a plain dictionary.
+        """
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> "RPLRecord":
+        """
+        Rebuild a record from :meth:`to_dict` output. Unknown keys are
+        ignored, and fields missing from ``d`` take their defaults.
+        """
         names = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in d.items() if k in names})
 
@@ -249,8 +363,21 @@ def _floats(a) -> list[float]:
     return [float(v) for v in np.ravel(a)]
 
 
+def _normalized(integral: float, perfect: float) -> float:
+    """
+    ``integral / perfect``, clipped to [0, 1] after a range check; NaN when
+    the perfect integral is not positive.
+    """
+    if perfect <= 0.0:
+        return math.nan
+    norm = integral / perfect
+    assert -1e-12 <= norm <= 1.0 + 1e-9, norm
+    return min(max(norm, 0.0), 1.0)
+
+
 class RPLEvaluator:
-    """Runs the readouts and the RPL loop, with both controls, for one target.
+    """
+    Runs the readouts and the RPL loop, with both controls, for one target.
 
     Args:
         residual_hidden: Hidden widths of the residual network.
@@ -294,22 +421,49 @@ class RPLEvaluator:
             self.readout_kwargs["alphas"] = tuple(alphas)
 
     def readout_for(self, spec: TargetSpec) -> Readout:
-        """The readout of ``spec``: shared reduced-rank for several outputs."""
+        """
+        The readout of ``spec``: one shared reduced-rank readout when the
+        target has several outputs, otherwise an independent ridge readout.
+        """
         if spec.n_outputs > 1:
             return ReducedRankReadout(
                 rank=int(spec.param("rank")), **self.readout_kwargs
             )
         return Readout(**self.readout_kwargs)
 
+    def _perfect(self, reward: float) -> float:
+        return perfect_integral(
+            self.n_episodes, reward, self.kl_floor, self.lambda_alpha, self.kl_ema_beta
+        )
+
     def _episodes(
         self,
         ys: np.ndarray,
         base: np.ndarray,
+        ceilings: np.ndarray,
         thresholds: np.ndarray,
         train: np.ndarray,
         test: np.ndarray,
         seed: int,
     ) -> dict:
+        """
+        One RPL loop on the base predictions ``base``.
+
+        The residual networks are trained once per episode, and the same
+        corrections feed two multiplier trackers: the raw one (reward from
+        the corrected R^2, cost from the whole correction) and the capped one
+        (reward from the corrected R^2 limited to ``ceilings``, cost from the
+        part of the correction needed to reach that level).
+
+        Args:
+            ys: Standardized targets for every row, shape ``(N, K)``.
+            base: Base predictions for every row, shape ``(N, K)``.
+            ceilings: Highest credited R^2 per output in the capped tracker.
+            thresholds: R^2 each output must exceed, per output.
+            train: Rows the residual networks train on.
+            test: Rows the corrected prediction is scored on.
+            seed: Seed of the residual networks.
+        """
         n_outputs = ys.shape[1]
         policies = [
             ResidualPolicy(
@@ -320,6 +474,7 @@ class RPLEvaluator:
             for k in range(n_outputs)
         ]
         tracker = LambdaTracker(0.0, self.kl_ema_beta, self.lambda_alpha, self.kl_floor)
+        capped = LambdaTracker(0.0, self.kl_ema_beta, self.lambda_alpha, self.kl_floor)
         residuals = ys[train] - base[train]
         combined = base[test]
         correction = np.zeros_like(combined)
@@ -328,25 +483,33 @@ class RPLEvaluator:
                 policy.fit_episode(base[train, k : k + 1], residuals[:, k])
                 correction[:, k] = policy.predict(base[test, k : k + 1])[:, 0]
             combined = base[test] + correction
-            reward = float(np.min(r2(ys[test], combined) - thresholds))
-            tracker.step(episode, reward, float(np.mean(correction**2)))
+            scores = r2(ys[test], combined)
+            tracker.step(
+                episode,
+                float(np.min(scores - thresholds)),
+                float(np.mean(correction**2)),
+            )
+            scale = needed_correction_scale(ys[test], base[test], correction, ceilings)
+            capped.step(
+                episode,
+                float(np.min(np.minimum(scores, ceilings) - thresholds)),
+                float(np.mean((correction * scale) ** 2)),
+            )
         summary = tracker.summary()
-        perfect = perfect_integral(
-            self.n_episodes,
-            float(np.min(1.0 - thresholds)),
-            self.kl_floor,
-            self.lambda_alpha,
-            self.kl_ema_beta,
-        )
-        norm = summary["integral"] / perfect if perfect > 0.0 else math.nan
-        if not math.isnan(norm):
-            assert -1e-12 <= norm <= 1.0 + 1e-9, norm
-            norm = min(max(norm, 0.0), 1.0)
+        summary_capped = capped.summary()
         return {
             **summary,
-            "integral_norm": norm,
+            "integral_norm": _normalized(
+                summary["integral"], self._perfect(float(np.min(1.0 - thresholds)))
+            ),
+            "integral_capped": summary_capped["integral"],
+            "integral_norm_capped": _normalized(
+                summary_capped["integral"],
+                self._perfect(float(np.min(ceilings - thresholds))),
+            ),
             "r2_final": r2(ys[test], combined),
             "lambda_history": _floats(tracker.lambdas),
+            "lambda_history_capped": _floats(capped.lambdas),
             "reward_history": [h["reward"] for h in tracker.history],
         }
 
@@ -360,7 +523,12 @@ class RPLEvaluator:
         variant: str = "",
         seed: int = 0,
     ) -> RPLRecord:
-        """Evaluate one surrogate's responses ``z_sur`` (all rows) on target ``spec``.
+        """
+        Evaluate one surrogate's responses ``z_sur`` on target ``spec``.
+
+        The target is standardized on the training rows, both readouts are
+        fitted, and the RPL loop runs on the surrogate readout's prediction,
+        on a zero base and on a shuffled base.
 
         Args:
             spec: Target.
@@ -380,21 +548,25 @@ class RPLEvaluator:
         result = self.readout_for(spec).fit_pair(
             dataset.z_gt, z_sur, ys, dataset.block, train, test
         )
-        thresholds = self.threshold_fraction * np.maximum(result.r2_gt, 0.0)
+        ceilings = np.maximum(result.r2_gt, 0.0)
+        thresholds = self.threshold_fraction * ceilings
         code = seeds.name_code(spec.level)
         target_code = seeds.name_code(spec.name)
         residual_seed = seeds.int_seed(seed, seeds.RESIDUAL, code, target_code)
 
+        def loop(b: np.ndarray) -> dict:
+            return self._episodes(
+                ys, b, ceilings, thresholds, train, test, residual_seed
+            )
+
         base = result.y_sur
-        main = self._episodes(ys, base, thresholds, train, test, residual_seed)
-        zero = self._episodes(
-            ys, np.zeros_like(base), thresholds, train, test, residual_seed
-        )
+        main = loop(base)
+        zero = loop(np.zeros_like(base))
         rng = seeds.stream(seed, seeds.CONTROL, code, target_code)
         shuffled = base.copy()
         shuffled[train] = base[rng.permutation(train)]
         shuffled[test] = base[rng.permutation(test)]
-        shuf = self._episodes(ys, shuffled, thresholds, train, test, residual_seed)
+        shuf = loop(shuffled)
 
         return RPLRecord(
             dataset=dataset.dataset_id,
@@ -426,4 +598,10 @@ class RPLEvaluator:
             seed=int(seed),
             lambda_history=main["lambda_history"],
             reward_history=main["reward_history"],
+            retention_capped=_floats(result.retention_capped),
+            integral_raw_capped=float(main["integral_capped"]),
+            integral_norm_capped=float(main["integral_norm_capped"]),
+            control_zero_integral_norm_capped=float(zero["integral_norm_capped"]),
+            control_shuffled_integral_norm_capped=float(shuf["integral_norm_capped"]),
+            lambda_history_capped=main["lambda_history_capped"],
         )

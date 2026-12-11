@@ -14,7 +14,7 @@ import logging
 import os
 import time
 
-from . import surrogates
+from . import plots, surrogates
 from .dataset import ResponseDataset
 from .records import RecordLog
 from .responses import VARIANTS, cross_fit
@@ -51,6 +51,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--iterations-per-episode", type=int, default=50)
     p.add_argument("--threshold-fraction", type=float, default=0.85)
     p.add_argument("--feasibility-cutoff", type=float, default=0.1)
+    p.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="skip RUN/rpl/records.csv and the figures in RUN/figures",
+    )
     p.add_argument("--log-level", default="INFO")
     return p.parse_args(argv)
 
@@ -89,7 +94,12 @@ def load_or_build_dataset(args: argparse.Namespace) -> ResponseDataset:
 
 
 def run(args: argparse.Namespace) -> int:
-    """Run every missing task and return the number of records written."""
+    """
+    Run every missing task and return the number of records written.
+
+    Unless ``--no-plots`` is given, the table and figures are then redrawn
+    from every record in the log.
+    """
     dataset = load_or_build_dataset(args)
     log = RecordLog(os.path.join(args.run_dir, "rpl", "records.jsonl"))
     done = log.keys()
@@ -138,19 +148,26 @@ def run(args: argparse.Namespace) -> int:
             log.append(record)
             written += 1
             logger.info(
-                "%s | %s/%s: r2_gt=%s r2_sur=%s integral_norm=%.3f "
-                "(zero %.3f, shuffled %.3f)%s",
+                "%s | %s/%s: r2_gt=%s r2_sur=%s integral_norm_capped=%.3f "
+                "(zero %.3f, shuffled %.3f) integral_norm=%.3f%s",
                 name,
                 spec.family,
                 spec.name,
                 ",".join(f"{v:.3f}" for v in record.r2_gt),
                 ",".join(f"{v:.3f}" for v in record.r2_sur),
+                record.integral_norm_capped,
+                record.control_zero_integral_norm_capped,
+                record.control_shuffled_integral_norm_capped,
                 record.integral_norm,
-                record.control_zero_integral_norm,
-                record.control_shuffled_integral_norm,
                 "" if record.feasible else " [infeasible]",
             )
     logger.info("wrote %d records to %s", written, log.path)
+    if not args.no_plots:
+        records = log.read()
+        plots.write_table(records, os.path.join(args.run_dir, "rpl", "records.csv"))
+        plots.plot_records(
+            records, os.path.join(args.run_dir, "figures"), args.feasibility_cutoff
+        )
     return written
 
 

@@ -27,7 +27,10 @@ def _standardizer(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def r2(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
-    """Coefficient of determination per output column."""
+    """
+    Coefficient of determination of ``pred`` against ``y``, one value per
+    output column.
+    """
     y, pred = _as_2d(y), _as_2d(pred)
     ss_res = ((y - pred) ** 2).sum(axis=0)
     ss_tot = ((y - y.mean(axis=0)) ** 2).sum(axis=0)
@@ -36,7 +39,15 @@ def r2(y: np.ndarray, pred: np.ndarray) -> np.ndarray:
 
 @dataclass
 class LinearFit:
-    """A fitted readout ``y = z W + c`` in the original units of ``z`` and ``y``."""
+    """
+    A fitted readout ``y = z W + c`` in the original units of ``z`` and ``y``.
+
+    Attributes:
+        alpha: Chosen ridge penalty.
+        coef: Weights ``W``, shape ``(C, K)``.
+        intercept: Offsets ``c``, shape ``(K,)``.
+        cv_loss: Mean validation loss over the block folds for each penalty.
+    """
 
     alpha: float
     coef: np.ndarray
@@ -44,12 +55,16 @@ class LinearFit:
     cv_loss: dict[float, float]
 
     def predict(self, z: np.ndarray) -> np.ndarray:
+        """
+        Readout prediction for responses ``z``, shape ``(N, K)``.
+        """
         return np.asarray(z, dtype=float) @ self.coef + self.intercept
 
 
 @dataclass
 class ReadoutResult:
-    """Ground-truth and surrogate readouts of one target.
+    """
+    Ground-truth and surrogate readouts of one target.
 
     Arrays have one entry per target output.
 
@@ -57,6 +72,8 @@ class ReadoutResult:
         r2_gt: Test R^2 of the readout from the ground-truth responses.
         r2_sur: Test R^2 of the readout from the surrogate responses.
         retention: ``r2_sur / r2_gt``; NaN where ``r2_gt <= 0``.
+        retention_capped: ``retention`` limited to at most 1, so a surrogate
+            gets no credit for a readout better than the ground truth's.
         feasible: ``r2_gt`` reaches the feasibility cut-off.
         alpha_gt, alpha_sur: Chosen ridge penalties.
         y_gt, y_sur: Readout predictions on every row, shape ``(N, K)``.
@@ -65,6 +82,7 @@ class ReadoutResult:
     r2_gt: np.ndarray
     r2_sur: np.ndarray
     retention: np.ndarray
+    retention_capped: np.ndarray
     feasible: np.ndarray
     alpha_gt: float
     alpha_sur: float
@@ -73,7 +91,13 @@ class ReadoutResult:
 
 
 class Readout:
-    """Ridge readout with standardization and block cross-validated penalty.
+    """
+    Ridge readout with standardization and a block cross-validated penalty.
+
+    Responses and targets are standardized with the mean and standard
+    deviation of the training rows. The penalty is the one with the lowest
+    mean squared error over block folds of the training rows; the readout is
+    then refitted on all training rows.
 
     Args:
         alphas: Candidate ridge penalties (on standardized data).
@@ -92,25 +116,38 @@ class Readout:
         self.feasibility_cutoff = float(feasibility_cutoff)
 
     def _solve(self, zs: np.ndarray, ys: np.ndarray, alpha: float) -> tuple:
-        """Ridge on centered copies of standardized ``zs``, ``ys``; returns (B, z0, y0)."""
+        """
+        Ridge solution on centered copies of the standardized ``zs`` and
+        ``ys``. Returns the weights ``B`` and the column means ``z0``, ``y0``
+        that were removed.
+        """
         z0, y0 = zs.mean(axis=0), ys.mean(axis=0)
         zc, yc = zs - z0, ys - y0
         gram = zc.T @ zc + alpha * np.eye(zc.shape[1])
         return np.linalg.solve(gram, zc.T @ yc), z0, y0
 
     def _fit_standardized(self, zs: np.ndarray, ys: np.ndarray, alpha: float) -> tuple:
+        """
+        Weights and centering of the readout on standardized data; a
+        subclass may constrain the weights.
+        """
         return self._solve(zs, ys, alpha)
 
     def fit(
         self, z: np.ndarray, y: np.ndarray, block: np.ndarray, train_rows: np.ndarray
     ) -> LinearFit:
-        """Choose the penalty on block folds of ``train_rows`` and fit on all of them.
+        """
+        Choose the penalty on block folds of ``train_rows`` and fit on all of
+        them.
 
         Args:
             z: Responses, shape ``(N, C)``.
             y: Targets, shape ``(N,)`` or ``(N, K)``.
             block: Block index of every row.
             train_rows: Rows used for fitting and for choosing the penalty.
+
+        Returns:
+            The fitted readout, in the original units of ``z`` and ``y``.
         """
         z, y = np.asarray(z, dtype=float), _as_2d(y)
         zm, zsd = _standardizer(z[train_rows])
@@ -140,9 +177,19 @@ class Readout:
         train_rows: np.ndarray,
         test_rows: np.ndarray,
     ) -> ReadoutResult:
-        """Fit and score the ground-truth and surrogate readouts of ``y``.
+        """
+        Fit and score the ground-truth and surrogate readouts of ``y``.
 
-        Each representation gets its own standardization and penalty.
+        Each representation gets its own standardization and penalty. Both
+        readouts are fitted on ``train_rows`` and scored on ``test_rows``.
+
+        Args:
+            z_gt: Ground-truth responses for every row.
+            z_sur: Surrogate responses for every row.
+            y: Targets, shape ``(N,)`` or ``(N, K)``.
+            block: Block index of every row.
+            train_rows: Rows for fitting and for choosing the penalties.
+            test_rows: Rows for scoring.
         """
         y2 = _as_2d(y)
         fit_gt = self.fit(z_gt, y2, block, train_rows)
@@ -156,6 +203,7 @@ class Readout:
             r2_gt=r2_gt,
             r2_sur=r2_sur,
             retention=retention,
+            retention_capped=np.minimum(retention, 1.0),
             feasible=r2_gt >= self.feasibility_cutoff,
             alpha_gt=fit_gt.alpha,
             alpha_sur=fit_sur.alpha,
@@ -165,7 +213,8 @@ class Readout:
 
 
 class ReducedRankReadout(Readout):
-    """Reduced-rank ridge readout shared across the K outputs of one task.
+    """
+    Reduced-rank ridge readout shared across the K outputs of one task.
 
     The ridge solution ``B`` (one shared penalty) is projected onto the ``rank``
     leading right singular vectors ``V_r`` of the fitted values of the

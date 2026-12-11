@@ -45,6 +45,7 @@ correction the surrogate readout's prediction still needs.
 | `rpl.py` | `ResidualPolicy`, `LambdaTracker`, `RPLEvaluator`, `RPLRecord` |
 | `records.py` | `RecordLog`, JSON lines with resume by key |
 | `driver.py` | serial driver |
+| `plots.py` | figures and the summary table, drawn from the records |
 
 ## Levels
 
@@ -69,6 +70,11 @@ of this package.
   `[0, 1]`. The correction size in the multiplier update is bounded below by
   `kl_floor` (default 0.01, in units of the target variance).
 - Tasks whose ground-truth R^2 is below `feasibility_cutoff` (default 0.1) are flagged.
+- The primary metrics are capped at the ground truth. Capped retention is at most 1.
+  The capped integral credits the corrected R^2 only up to the ground-truth readout's
+  R^2, and charges only the part of the correction needed to reach that level. So a
+  surrogate identical to the ground truth scores 1, and no surrogate scores more. The
+  raw retention and integral are kept in every record.
 
 ## Running
 
@@ -79,4 +85,21 @@ python -m stepping_stones.driver --run-dir RUN --levels 2 3 4 5 CS --cs-degree 8
 ```
 
 The driver writes `RUN/data/<dataset>.h5` and appends to `RUN/rpl/records.jsonl`; a
-second invocation skips every task already logged.
+second invocation skips every task already logged. It then writes the table
+`RUN/rpl/records.csv` and the figures in `RUN/figures/` from every logged record
+(`--no-plots` skips both). To redraw them alone:
+
+```bash
+python -m stepping_stones.plots --run-dir RUN
+```
+
+For each dataset, response variant and level, the figures show:
+- the readout R^2 of the ground truth and of each surrogate per target, with the
+  retention ratio below it;
+- the normalized offloading integral per task;
+- for Levels 2, 4 and 5, the multiplier over episodes;
+- for Level CS, the capacity per polynomial degree and the fraction of it each
+  surrogate keeps.
+
+A summary figure gives the mean retention and integral per level. In retention bars,
+the solid part is the capped value and a hatched part above it is the raw excess.

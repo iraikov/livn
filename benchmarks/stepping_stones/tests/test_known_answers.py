@@ -1,4 +1,14 @@
-"""Known-answer checks of the readout and RPL classes on the random-MLP substrate."""
+"""
+Known-answer checks of the readout and RPL classes on the random-MLP
+substrate.
+
+The compared surrogates are the substrate itself, two copies of it with added
+noise, and the cross-fitted static baselines. ``MLPStatic`` reads some
+nonlinear targets out better than the substrate does, so it also checks that
+the capped metrics give no credit beyond the ground truth.
+"""
+
+import math
 
 import numpy as np
 import pytest
@@ -12,9 +22,10 @@ from stepping_stones import (
     targets,
 )
 from stepping_stones.responses import cross_fit
-from stepping_stones.surrogates import RidgeStatic
+from stepping_stones.surrogates import MLPStatic, RidgeStatic
 
 TOL = 1e-9
+RANK_TOL = 0.02
 
 
 @pytest.fixture(scope="module")
@@ -34,6 +45,7 @@ def responses(dataset):
     out = {
         "oracle": dataset.z_gt,
         "RidgeStatic": cross_fit(RidgeStatic, dataset, seed=0).z_crossfit,
+        "MLPStatic": cross_fit(MLPStatic, dataset, seed=0).z_crossfit,
     }
     for level in (0.3, 1.0):
         out[f"noisy_{level}"] = (
@@ -56,6 +68,20 @@ def test_identical_surrogate_has_retention_one(records, specs):
         rec = records[("oracle", spec.name)]
         assert rec.r2_sur == rec.r2_gt
         assert all(r == 1.0 for r in rec.retention if not np.isnan(r))
+        assert all(r == 1.0 for r in rec.retention_capped if not np.isnan(r))
+
+
+def test_retention_is_capped_at_one(records):
+    above = 0
+    for rec in records.values():
+        for raw, capped in zip(rec.retention, rec.retention_capped, strict=True):
+            if math.isnan(raw):
+                assert math.isnan(capped)
+            else:
+                assert capped == min(raw, 1.0)
+                above += raw > 1.0
+    assert above > 0
+    assert records[("MLPStatic", "quadratic")].retention[0] > 1.0
 
 
 def test_identical_surrogate_has_the_highest_integral(records, specs, responses):
@@ -63,28 +89,25 @@ def test_identical_surrogate_has_the_highest_integral(records, specs, responses)
         oracle = records[("oracle", spec.name)]
         if not oracle.feasible:
             continue
+        best = oracle.integral_norm_capped
         for name in responses:
             rec = records[(name, spec.name)]
-            if name == "oracle" or max(rec.r2_sur) >= min(oracle.r2_gt):
-                # an x-linear surrogate reads linear targets out exactly, as the
-                # substrate does; only surrogates that lose readout R^2 are compared
-                continue
-            assert rec.integral_norm <= oracle.integral_norm + 0.02, (name, spec.name)
-        assert oracle.control_zero_integral_norm <= oracle.integral_norm
-        assert oracle.control_shuffled_integral_norm <= oracle.integral_norm
+            assert rec.integral_norm_capped <= best + RANK_TOL, (name, spec.name)
+        assert oracle.control_zero_integral_norm_capped <= best
+        assert oracle.control_shuffled_integral_norm_capped <= best
 
 
 def test_more_noise_lowers_the_integral(records, specs):
     for spec in specs:
         if not records[("oracle", spec.name)].feasible:
             continue
-        values = [
-            records[(n, spec.name)].integral_norm
-            for n in ("oracle", "noisy_0.3", "noisy_1.0")
-        ]
-        assert values[0] + 0.02 >= values[1] and values[1] + 0.02 >= values[2], (
-            spec.name
-        )
+        for field in ("integral_norm", "integral_norm_capped"):
+            values = [
+                getattr(records[(n, spec.name)], field)
+                for n in ("oracle", "noisy_0.3", "noisy_1.0")
+            ]
+            assert values[0] + RANK_TOL >= values[1], (spec.name, field)
+            assert values[1] + RANK_TOL >= values[2], (spec.name, field)
 
 
 def test_linear_substrate_reads_linear_targets(evaluator):
@@ -100,12 +123,14 @@ def test_linear_substrate_reads_linear_targets(evaluator):
 
 def test_zero_base_control_is_lowest(records):
     for rec in records.values():
-        if rec.feasible:
-            assert rec.control_zero_integral_norm <= rec.integral_norm + TOL
-            assert (
-                rec.control_zero_integral_norm
-                <= rec.control_shuffled_integral_norm + TOL
-            )
+        if not rec.feasible:
+            continue
+        for suffix in ("", "_capped"):
+            zero = getattr(rec, f"control_zero_integral_norm{suffix}")
+            shuffled = getattr(rec, f"control_shuffled_integral_norm{suffix}")
+            main = getattr(rec, f"integral_norm{suffix}")
+            assert zero <= main + TOL, (rec.surrogate, rec.target, suffix)
+            assert zero <= shuffled + TOL, (rec.surrogate, rec.target, suffix)
 
 
 def test_uninformative_base_does_not_reach_the_ceiling(records):
@@ -120,16 +145,26 @@ def test_uninformative_base_does_not_reach_the_ceiling(records):
 
 def test_integrals_are_bounded(records):
     for rec in records.values():
-        for v in (
+        values = [
             rec.integral_norm,
             rec.control_zero_integral_norm,
             rec.control_shuffled_integral_norm,
-        ):
+        ]
+        if rec.feasible:
+            values += [
+                rec.integral_norm_capped,
+                rec.control_zero_integral_norm_capped,
+                rec.control_shuffled_integral_norm_capped,
+            ]
+        for v in values:
             assert 0.0 <= v <= 1.0
 
 
 class _Scaled:
-    """The named functions times a large factor, under another family name."""
+    """
+    The named functions times a large factor and shifted, under another
+    family name.
+    """
 
     name = "scaled"
     level = "4"
@@ -157,6 +192,9 @@ def test_integrals_do_not_depend_on_target_scale(monkeypatch, dataset):
         plain = ev.run(targets.TargetSpec.make("named", name), dataset, dataset.z_gt)
         scaled = ev.run(targets.TargetSpec.make("scaled", name), dataset, dataset.z_gt)
         assert scaled.integral_norm == pytest.approx(plain.integral_norm, abs=1e-6)
+        assert scaled.integral_norm_capped == pytest.approx(
+            plain.integral_norm_capped, abs=1e-6
+        )
         assert scaled.r2_gt == pytest.approx(plain.r2_gt, abs=1e-9)
     rosenbrock = ev.run(
         targets.TargetSpec.make("named", "rosenbrock"), dataset, dataset.z_gt
