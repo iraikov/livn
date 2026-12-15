@@ -1,12 +1,11 @@
 """
-Job B: run the readouts and the RPL loop on every fitted surrogate, in
-parallel.
+Run the readouts and the RPL loop on every fitted surrogate, in parallel.
 
 Usage::
 
     mpirun -n N python -m stepping_stones.rpl_job --run-dir RUN --levels 2 3 4 5 CS
 
-It reads what job A wrote in the same run directory. Each task evaluates one
+It reads what ``fit_job`` wrote in the same run directory. Each task evaluates one
 (dataset, surrogate, response variant, target); the controller appends each
 record to ``rpl/records.jsonl`` as it arrives and skips every task already
 there, so a stopped or killed job continues where it left off. At the end
@@ -45,7 +44,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--surrogates",
         nargs="+",
         default=None,
-        help="surrogates to evaluate (default: every one job A fitted)",
+        help="surrogates to evaluate (default: every one fit_job fitted)",
     )
     p.add_argument("--n-episodes", type=int, default=30)
     p.add_argument("--iterations-per-episode", type=int, default=50)
@@ -74,7 +73,7 @@ def evaluator_settings(args: argparse.Namespace, fit: dict) -> dict:
 
 def settings_from_args(args: argparse.Namespace, fit: dict) -> dict:
     """
-    The settings that determine job B's records, stored in ``run.json``.
+    The settings that determine ``rpl_job``'s records, stored in ``run.json``.
     """
     return {
         "levels": list(args.levels),
@@ -87,7 +86,7 @@ def settings_from_args(args: argparse.Namespace, fit: dict) -> dict:
 
 def dataset_ids(fit: dict) -> list[str]:
     """
-    Ids of every dataset job A was set up to make, in run order.
+    Ids of every dataset ``fit_job`` was set up to make, in run order.
     """
     return [
         dataset_id(substrate_from_description(description), seed)
@@ -104,7 +103,7 @@ def tasks_to_run(
 ) -> list[tuple[str, str, str, str, TargetSpec, int]]:
     """
     Every (dataset, group, surrogate, variant, spec, seed) whose record is
-    not yet logged, in run order. Groups that job A has not finished are
+    not yet logged, in run order. Groups that ``fit_job`` has not finished are
     left out with a warning.
     """
     finished = run.done_groups()
@@ -122,7 +121,7 @@ def tasks_to_run(
             for name in names:
                 group = group_name(name, did)
                 if group not in finished:
-                    logger.warning("%s: not fitted by job A; skipped", group)
+                    logger.warning("%s: not fitted by fit_job; skipped", group)
                     continue
                 for variant in args.variants:
                     out.extend(
@@ -135,7 +134,7 @@ def tasks_to_run(
 
 def run(args: argparse.Namespace) -> dict:
     """
-    Run job B and return, on the controller, the number of tasks submitted
+    Run ``rpl_job`` and return, on the controller, the number of tasks submitted
     and whether the job stopped early. Other ranks return an empty
     dictionary.
     """
@@ -143,7 +142,7 @@ def run(args: argparse.Namespace) -> dict:
     run_dir = RunDirectory(args.run_dir)
     fit = run_dir.read_settings().get("fit")
     if fit is None:
-        raise RuntimeError(f"{run_dir.root} has no job A settings; run fit_job first")
+        raise RuntimeError(f"{run_dir.root} has no fit_job settings; run fit_job first")
     settings = settings_from_args(args, fit)
     run_dir.check_settings("rpl", settings)
     budget = TaskBudget(args.max_tasks)

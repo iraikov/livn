@@ -17,7 +17,7 @@ Each dataset of ``OLD`` (or those named with ``--datasets``) is written to
 - ``--train-subset``: only the first ``N`` training stimuli, for learning
   curves.
 
-Job A started on ``NEW`` then finds the datasets and only fits the
+``fit_job`` started on ``NEW`` then finds the datasets and only fits the
 surrogates. It needs the options that describe the derived dataset: the new
 ``--response-edges``, no ``--repeats`` after ``--view``, and the full
 stimulus set after ``--train-subset``.

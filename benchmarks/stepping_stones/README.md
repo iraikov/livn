@@ -49,8 +49,8 @@ correction the surrogate readout's prediction still needs.
 | `run_directory.py` | `RunDirectory`: the files of a run, written atomically, and the settings check |
 | `task_queue.py` | `TaskQueue`, `TaskBudget`: the controller's submission loop for distwq tasks |
 | `tasks.py` | distwq task functions: `simulate_block`, `fit_fold`, `refit`, `rpl_eval` |
-| `fit_job.py` | job A: datasets and surrogate fits, in parallel |
-| `rpl_job.py` | job B: readouts and RPL on every fitted surrogate, in parallel |
+| `fit_job.py` | datasets and surrogate fits, in parallel |
+| `rpl_job.py` | readouts and RPL on every fitted surrogate, in parallel |
 | `derive_dataset.py` | derives datasets into a new run: other response windows, views of repeated stimuli, training subsets |
 | `calibrate.py` | throughput of livn simulations for layouts of processes x threads |
 | `vista/` | Slurm scripts for TACC Vista (see `vista/README.md`) |
@@ -116,8 +116,8 @@ the solid part is the capped value and a hatched part above it is the raw excess
 
 ## Parallel jobs
 
-Job A writes the datasets and fits the surrogates; job B runs the readouts and the
-RPL loop on what job A wrote. Both run on distwq: rank 0 is the controller, every
+`fit_job` writes the datasets and fits the surrogates; `rpl_job` runs the readouts
+and the RPL loop on what `fit_job` wrote. Both run on distwq: rank 0 is the controller, every
 other rank is a worker. Launch them with the Open MPI launcher:
 
 ```bash
@@ -178,7 +178,7 @@ with several threads each give the most throughput there. The short protocol abo
 (360 stimuli of 0.8 s) takes about 80 minutes with one eight-thread worker. The tests
 of `LivnCulture` that simulate run only when livn's checkout is on `PYTHONPATH`.
 
-With `--repeats R`, job A presents every stimulus `R` times (in passes, each in its
+With `--repeats R`, `fit_job` presents every stimulus `R` times (in passes, each in its
 own order) to measure trial-to-trial variation; such a dataset is not fitted directly
 (repeats of one stimulus would fall in different folds), but through its views:
 `derive_dataset --view single` (first presentations) and `--view mean` (averages over
@@ -187,7 +187,7 @@ curves. Long runs belong on Vista (`vista/README.md`).
 
 Since the binned counts are kept, a dataset can be given other response windows
 without simulating again. `derive_dataset` writes the recomputed datasets into a new
-run directory; job A started there with the same culture options and the same
+run directory; `fit_job` started there with the same culture options and the same
 `--response-edges` finds them and only fits the surrogates (it refuses a dataset made
 with other settings):
 
@@ -198,7 +198,7 @@ python -m stepping_stones.fit_job --run-dir RUN2 --substrate livn \
     --n-train 240 --n-test 120 --block-size 30 --response-edges 0 20 50 100 300
 ```
 
-Job B and `python -m stepping_stones.plots` also draw example figures for every
+`rpl_job` and `python -m stepping_stones.plots` also draw example figures for every
 dataset: response maps over the stimulus plane (for spike counts, with a row of the
 ground truth smoothed over the plane, since single trials are noisy), response
 vectors of four example stimuli, surrogate against ground truth, and (for cultures)

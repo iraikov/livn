@@ -989,7 +989,7 @@ def main(argv=None) -> int:
     out_dir = args.out_dir or os.path.join(args.run_dir, "figures")
     write_table(records, os.path.join(args.run_dir, "rpl", "records.csv"))
     plot_records(records, out_dir, args.feasibility_cutoff)
-    # The example figures also need job A's datasets and responses.
+    # The example figures also need fit_job's datasets and responses.
     from .example_plots import plot_run_examples
     from .rpl_job import dataset_ids
     from .run_directory import RunDirectory

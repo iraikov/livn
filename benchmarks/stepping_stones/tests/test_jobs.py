@@ -1,5 +1,5 @@
 """
-Tests of jobs A and B in one process, where distwq runs every task on the
+Tests of ``fit_job`` and ``rpl_job`` in one process, where distwq runs every task on the
 controller: agreement with the serial driver, resume after a stop, and
 handling of changed settings and failing tasks.
 """

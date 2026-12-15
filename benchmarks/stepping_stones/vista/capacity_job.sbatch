@@ -6,7 +6,7 @@
 #
 # One configuration of the capacity experiments from start to finish (see
 # capacity_configs.sh): simulate the dataset, fit the static surrogates, run
-# the benchmark (job B). For the repeated-stimulus configuration, the
+# the benchmark (rpl_job). For the repeated-stimulus configuration, the
 # single-trial and mean views are then benchmarked separately; for e470,
 # smaller training sets as well. Every step resumes from what is already in
 # its run directory, so a job that hit its time limit is simply submitted
@@ -42,15 +42,15 @@ print('rank', MPI.COMM_WORLD.rank, 'of', MPI.COMM_WORLD.size, socket.gethostname
       len(os.sched_getaffinity(0)), 'cores', flush=True)
 "
 
-# Job A (all phases) and job B on one run directory.
+# fit_job (all phases) and rpl_job on one run directory.
 benchmark() {
     local dir=$1
     shift
-    log "job A: $dir"
+    log "fit_job: $dir"
     # shellcheck disable=SC2086
     $SS_LAUNCH python -m stepping_stones.fit_job --run-dir "$dir" $CFG_ARGS "$@" \
         --livn-threads "$SS_LIVN_THREADS" --log-level INFO
-    log "job B: $dir"
+    log "rpl_job: $dir"
     # shellcheck disable=SC2086
     $SS_LAUNCH python -m stepping_stones.rpl_job --run-dir "$dir" $CAPACITY_RPL_ARGS \
         --log-level INFO
@@ -67,7 +67,7 @@ derive() {
 }
 
 if [ "$CFG_REPEATS" -gt 1 ]; then
-    log "job A, data only: $run"
+    log "fit_job, data only: $run"
     # shellcheck disable=SC2086
     $SS_LAUNCH python -m stepping_stones.fit_job --run-dir "$run" $CFG_ARGS \
         --repeats "$CFG_REPEATS" --phases data \

@@ -125,14 +125,14 @@ def test_killed_jobs_resume_to_the_serial_records(tmp_path):
     run = RunDirectory(run_dir)
 
     process = _launch("stepping_stones.fit_job", run_dir, FIT)
-    assert _kill_when(process, _fit_partly_done(run)), "job A ended before the kill"
+    assert _kill_when(process, _fit_partly_done(run)), "fit_job ended before the kill"
     groups = run.read_manifest()["groups"]
     assert not all(g["status"] == "done" for g in groups.values())
     _finish("stepping_stones.fit_job", run_dir, FIT)
     assert all(g["status"] == "done" for g in run.read_manifest()["groups"].values())
 
     process = _launch("stepping_stones.rpl_job", run_dir, RPL)
-    assert _kill_when(process, _rpl_partly_done(run, 10)), "job B ended first"
+    assert _kill_when(process, _rpl_partly_done(run, 10)), "rpl_job ended first"
     killed_at = len(run.record_log().read())
     _finish("stepping_stones.rpl_job", run_dir, RPL)
 

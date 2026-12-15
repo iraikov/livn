@@ -9,10 +9,10 @@ CAPACITY_CONFIGS="e470 ei470 e3i470 e470-amp5-15 e470-pair200 e470-pair600 e470-
 # Training-set sizes of the learning curve, besides the full set of e470.
 CAPACITY_LEARNING_CURVE="240 480"
 
-# Job B settings shared by every configuration.
+# rpl_job settings shared by every configuration.
 CAPACITY_RPL_ARGS="--levels 2 3 4 5 CS --cs-degree 8"
 
-# Set CFG_ARGS (job A options) and CFG_REPEATS (presentations per stimulus)
+# Set CFG_ARGS (fit_job options) and CFG_REPEATS (presentations per stimulus)
 # for configuration $1. With SS_SMOKE=1, sizes shrink to a run of minutes.
 capacity_config() {
     local sizes="--n-train 960 --n-test 240 --block-size 30"

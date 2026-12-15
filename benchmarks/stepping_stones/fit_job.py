@@ -1,5 +1,5 @@
 """
-Job A: generate the ground-truth datasets and fit the surrogates, in parallel.
+Generate the ground-truth datasets and fit the surrogates, in parallel.
 
 Usage::
 
@@ -13,7 +13,7 @@ The job runs one distwq environment with two sessions:
 - **fit**: one task per (dataset, surrogate, configuration, fold). As soon
   as every fold of a (surrogate, dataset) group is in, the controller
   selects the configuration and training length and queues the refit. The
-  refit's responses, in both variants, are what job B reads.
+  refit's responses, in both variants, are what ``rpl_job`` reads.
 
 Everything finished is on disk as soon as it finishes, so a job that is
 stopped or killed continues where it left off when submitted again, and a
@@ -176,7 +176,7 @@ def datasets_from_args(
 
 def settings_from_args(args: argparse.Namespace) -> dict:
     """
-    The settings that determine job A's output, stored in ``run.json``.
+    The settings that determine ``fit_job``'s output, stored in ``run.json``.
     """
     return {
         "substrates": [s.describe() for s in substrates_from_args(args)],
@@ -383,7 +383,7 @@ class FitPhase:
 
 def run(args: argparse.Namespace) -> dict:
     """
-    Run job A and return, on the controller, a summary with the number of
+    Run ``fit_job`` and return, on the controller, a summary with the number of
     tasks submitted and whether the job stopped early or is complete. Other
     ranks return an empty dictionary.
     """

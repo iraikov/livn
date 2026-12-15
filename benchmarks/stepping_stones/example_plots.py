@@ -516,7 +516,7 @@ def plot_run_examples(
 ) -> list[str]:
     """
     Draw the example figures of every dataset of a run, with the
-    cross-fitted responses of each surrogate that job A finished.
+    cross-fitted responses of each surrogate that ``fit_job`` finished.
 
     Args:
         run: The run directory.

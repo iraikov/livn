@@ -1,5 +1,5 @@
 """
-Task functions that distwq workers run for jobs A and B.
+Task functions that distwq workers run for ``fit_job`` and ``rpl_job``.
 
 Each task takes small, picklable arguments (names, paths, seeds, a target
 spec) and returns a small result to the controller. Data that many tasks

@@ -1,5 +1,5 @@
 """
-Jobs A and B across MPI ranks give the serial driver's records exactly,
+``fit_job`` and ``rpl_job`` across MPI ranks give the serial driver's records exactly,
 also when stopped and resubmitted.
 
 Every rank runs these tests together. Run under the Open MPI launcher, for

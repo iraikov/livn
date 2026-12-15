@@ -1,12 +1,12 @@
 """
 The files of one benchmark run, and how each is written and read.
 
-Jobs A (fitting) and B (RPL evaluation), and every restart of either, share
-their work only through files in one run directory. A restart decides what is
-left to do from what is already there. This module is the one place that
-knows where each file lives and how it is written: every file is written
-under a temporary name and then renamed, so a job killed at any moment never
-leaves a partly written file under its final name.
+``fit_job`` (fitting) and ``rpl_job`` (RPL evaluation), and every restart of
+either, share their work only through files in one run directory. A restart
+decides what is left to do from what is already there. This module is the
+one place that knows where each file lives and how it is written: every file
+is written under a temporary name and then renamed, so a job killed at any
+moment never leaves a partly written file under its final name.
 
 Layout::
 
