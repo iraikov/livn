@@ -42,9 +42,15 @@ class ResponseDataset:
         X: Stimuli, shape ``(N, n)``.
         block: Recording block of each stimulus, shape ``(N,)``.
         train_mask: True for stimuli in training blocks.
-        z_gt: Ground-truth static responses, shape ``(N, C)``.
-        counts, actions, onsets: Time-resolved recordings, when the
-            substrate provides them.
+        z_gt: Ground-truth static responses, shape ``(N, d)``: one value
+            per response feature (per channel, or per channel and time
+            window).
+        counts: Binned spike counts around each stimulus, shape
+            ``(N, bins, C)``, when the substrate records them.
+        actions: Stimulation per bin around each stimulus, shape
+            ``(N, bins, n)``.
+        onsets: Bin index of each stimulus onset within its bins, shape
+            ``(N,)``.
         header: Provenance: substrate, stimulus set, seeds and versions.
     """
 

@@ -14,7 +14,7 @@ import logging
 import os
 import time
 
-from . import plots, surrogates
+from . import example_plots, plots, surrogates
 from .dataset import ResponseDataset, dataset_id
 from .records import RecordLog
 from .responses import VARIANTS, cross_fit
@@ -116,6 +116,7 @@ def run(args: argparse.Namespace) -> int:
         n_folds=args.folds,
     )
     written = 0
+    responses = {}
     for name in args.surrogates:
         todo = [
             s
@@ -136,6 +137,7 @@ def run(args: argparse.Namespace) -> int:
             time.perf_counter() - t0,
         )
         z_sur = fit.responses(args.responses)
+        responses[name] = fit.responses("cross-fitted")
         for spec in todo:
             record = evaluator.run(
                 spec,
@@ -167,6 +169,10 @@ def run(args: argparse.Namespace) -> int:
         plots.write_table(records, os.path.join(args.run_dir, "rpl", "records.csv"))
         plots.plot_records(
             records, os.path.join(args.run_dir, "figures"), args.feasibility_cutoff
+        )
+        # Responses exist only for surrogates fitted in this invocation.
+        example_plots.plot_examples(
+            dataset, responses, os.path.join(args.run_dir, "figures")
         )
     return written
 

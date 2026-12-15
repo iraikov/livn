@@ -23,6 +23,7 @@ finished job submitted again does nothing.
 import argparse
 import functools
 import logging
+import os
 import sys
 
 import numpy as np
@@ -47,16 +48,48 @@ def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     p.add_argument("--run-dir", required=True)
     p.add_argument(
+        "--substrate",
+        default="random-mlp",
+        choices=("random-mlp", "livn"),
+        help="the random-MLP proxy, or a simulated livn culture",
+    )
+    p.add_argument(
         "--substrate-seeds",
         type=int,
         nargs="+",
         default=[0],
-        help="one proxy substrate per seed",
+        help="one substrate per seed (proxy weights, or culture noise)",
     )
     proxy = p.add_argument_group("random-MLP proxy")
     proxy.add_argument("--hidden-sizes", type=int, nargs="*", default=[64, 32])
     proxy.add_argument("--n-channels", type=int, default=16)
     proxy.add_argument("--noise-sd", type=float, default=0.0)
+    culture = p.add_argument_group("livn culture")
+    culture.add_argument("--system", default="E-470")
+    culture.add_argument("--electrodes", type=int, nargs="+", default=[77, 121])
+    culture.add_argument(
+        "--amplitude-range", type=float, nargs=2, default=[5.0, 30.0], help="uA"
+    )
+    culture.add_argument("--polarity", type=int, default=-1, choices=(-1, 1))
+    culture.add_argument("--pulse-width", type=float, default=0.2, help="ms")
+    culture.add_argument("--history-ms", type=float, default=500.0)
+    culture.add_argument("--response-ms", type=float, default=300.0)
+    culture.add_argument(
+        "--response-edges",
+        type=float,
+        nargs="+",
+        default=None,
+        help="edges of the response windows in ms after the pulse "
+        "(default 0 20 50 100 300; '0 300' for one count per electrode)",
+    )
+    culture.add_argument("--bin-ms", type=float, default=10.0)
+    culture.add_argument("--warmup-ms", type=float, default=1000.0)
+    culture.add_argument(
+        "--livn-threads",
+        type=int,
+        default=None,
+        help="native simulator threads (default: LIVN_NATIVE_THREADS)",
+    )
     p.add_argument("--data-seeds", type=int, nargs="+", default=[0])
     p.add_argument("--n-train", type=int, default=600)
     p.add_argument("--n-test", type=int, default=300)
@@ -77,8 +110,30 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def substrates_from_args(args: argparse.Namespace) -> list[Substrate]:
     """
-    One random-MLP proxy substrate per seed.
+    One substrate per seed, of the kind ``--substrate`` names.
     """
+    if args.substrate == "livn":
+        from .livn_culture import LivnCulture
+
+        return [
+            LivnCulture(
+                system=args.system,
+                seed=seed,
+                electrodes=tuple(args.electrodes),
+                amplitude_range=tuple(args.amplitude_range),
+                polarity=args.polarity,
+                pulse_width=args.pulse_width,
+                history_ms=args.history_ms,
+                response_ms=args.response_ms,
+                response_edges_ms=(
+                    None if args.response_edges is None else tuple(args.response_edges)
+                ),
+                bin_ms=args.bin_ms,
+                warmup_ms=args.warmup_ms,
+                threads=args.livn_threads,
+            )
+            for seed in args.substrate_seeds
+        ]
     return [
         RandomMLPSubstrate(
             n_inputs=2,
@@ -314,6 +369,10 @@ def run(args: argparse.Namespace) -> dict:
     ranks return an empty dictionary.
     """
     tasks.pin_threads(args.threads)
+    if getattr(args, "livn_threads", None) is not None:
+        # Workers rebuild cultures from their descriptions, which leave the
+        # thread count to livn; set it for every rank before livn loads.
+        os.environ["LIVN_NATIVE_THREADS"] = str(args.livn_threads)
     run_dir = RunDirectory(args.run_dir)
     settings = settings_from_args(args)
     # Every rank checks, so a mismatch stops all ranks before distwq starts.

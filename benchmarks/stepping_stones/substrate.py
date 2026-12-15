@@ -144,4 +144,8 @@ def substrate_from_description(description: dict) -> Substrate:
             seed=description["seed"],
             noise_sd=description["noise_sd"],
         )
+    if kind == "LivnCulture":
+        from .livn_culture import LivnCulture
+
+        return LivnCulture.from_description(description)
     raise ValueError(f"unknown substrate kind {kind!r}")

@@ -35,6 +35,7 @@ correction the surrogate readout's prediction still needs.
 |---|---|
 | `seeds.py` | independent random streams, `SeedSequence(seed, spawn_key=key)` |
 | `substrate.py` | `Substrate` protocol, `BlockRecording`, `RandomMLPSubstrate` (tests and development only) |
+| `livn_culture.py` | `LivnCulture`: a livn predefined system stimulated through its MEA; windowed responses and `derive_dataset` |
 | `stimulus.py` | `StimulusSet`: stimuli on `[-1, 1]^n`, recording blocks, train/test split |
 | `dataset.py` | `ResponseDataset`, stored as one HDF5 file |
 | `targets.py` | `TargetSpec` and the families of levels 2, 3, 4, 5 and CS |
@@ -50,7 +51,9 @@ correction the surrogate readout's prediction still needs.
 | `tasks.py` | distwq task functions: `simulate_block`, `fit_fold`, `refit`, `rpl_eval` |
 | `fit_job.py` | job A: datasets and surrogate fits, in parallel |
 | `rpl_job.py` | job B: readouts and RPL on every fitted surrogate, in parallel |
+| `derive_dataset.py` | derives datasets into a new run: other response windows |
 | `plots.py` | figures and the summary table, drawn from the records |
+| `example_plots.py` | example inputs and responses: ground truth next to each surrogate |
 
 ## Levels
 
@@ -140,3 +143,53 @@ with SIGKILL and resumed:
     benchmarks/stepping_stones/tests/test_mpi_jobs.py
 SS_MPI_LAUNCH=1 python -m pytest benchmarks/stepping_stones/tests/test_kill_resume.py
 ```
+
+## Simulated cultures (livn)
+
+`LivnCulture` runs one of livn's predefined systems (default `E-470`) on its native
+backend. Inputs `x_0` and `x_1` set the amplitudes of one monophasic pulse on two
+stimulation electrodes (default 77 and 121; cathodic, 5 to 30 uA, 0.2 ms). The
+response is the spike count each MEA electrode detects in each of a few time windows
+after the pulse (`--response-edges`, default 0, 20, 50, 100 and 300 ms: 4 windows x 24
+electrodes = 96 values for `E-470`; `0 300` gives one count per electrode). Much of
+what the culture computes is in spike timing: on `E-470`, the windowed response holds
+about four times the capacity of the total count. Binned counts (10 ms) of the whole
+period, including the 500 ms before the pulse, are kept in the dataset. Each block is one continuous simulation
+from a shared warmed-up state with its own noise stream, so blocks reproduce exactly
+in any process.
+
+livn must come from its source checkout, with the native backend selected; the first
+run compiles the native library:
+
+```bash
+export PYTHONPATH=$PWD/benchmarks:$PWD/src LIVN_BACKEND=native
+/usr/bin/mpirun.openmpi --bind-to none -x PYTHONPATH -x LIVN_BACKEND \
+    -n 2 python -m stepping_stones.fit_job --run-dir RUN --substrate livn \
+    --n-train 240 --n-test 120 --block-size 30 --livn-threads 8
+```
+
+E-470 costs about 65 s of wall time per simulated second on one thread and 17 s on
+eight threads of one process. Results do not depend on the thread count. Separate
+simulations in separate processes slow each other down: on an 8-core workstation,
+eight one-thread workers run at about 330 s per simulated second each, so few workers
+with several threads each give the most throughput there. The short protocol above
+(360 stimuli of 0.8 s) takes about 80 minutes with one eight-thread worker. The tests
+of `LivnCulture` that simulate run only when livn's checkout is on `PYTHONPATH`.
+
+Since the binned counts are kept, a dataset can be given other response windows
+without simulating again. `derive_dataset` writes the recomputed datasets into a new
+run directory; job A started there with the same culture options and the same
+`--response-edges` finds them and only fits the surrogates:
+
+```bash
+python -m stepping_stones.derive_dataset --from-run RUN --to-run RUN2 \
+    --response-edges 0 20 50 100 300
+python -m stepping_stones.fit_job --run-dir RUN2 --substrate livn \
+    --n-train 240 --n-test 120 --block-size 30 --response-edges 0 20 50 100 300
+```
+
+Job B and `python -m stepping_stones.plots` also draw example figures for every
+dataset: response maps over the stimulus plane (for spike counts, with a row of the
+ground truth smoothed over the plane, since single trials are noisy), response
+vectors of four example stimuli, surrogate against ground truth, and (for cultures)
+the binned activity around the stimuli.

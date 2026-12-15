@@ -20,7 +20,7 @@ import sys
 
 from distwq.future import DistributedEnvironment
 
-from . import plots, tasks
+from . import example_plots, plots, tasks
 from .dataset import dataset_id
 from .fit_job import configure_logging
 from .responses import VARIANTS
@@ -183,6 +183,12 @@ def run(args: argparse.Namespace) -> dict:
                 plots.write_table(records, run_dir.table_path)
                 plots.plot_records(
                     records, run_dir.figures_dir, args.feasibility_cutoff
+                )
+                example_plots.plot_run_examples(
+                    run_dir,
+                    dataset_ids(fit),
+                    args.surrogates or fit["surrogates"],
+                    run_dir.figures_dir,
                 )
     if summary:
         logger.info(

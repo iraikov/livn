@@ -212,7 +212,8 @@ def _offsets(n_series: int) -> tuple[np.ndarray, float]:
 def _clipped_bars(ax, xs, values, width, lo, hi, **kwargs) -> None:
     """
     Bars of ``values`` clipped to ``[lo, hi]``. A clipped bar carries its
-    true value as a small label at the clipped end, so no value is hidden.
+    true value as a small label just inside the clipped end, so no value is
+    hidden and the label stays clear of the axes title.
     """
     values = np.asarray(values, dtype=float)
     shown = np.clip(values, lo, hi)
@@ -223,13 +224,14 @@ def _clipped_bars(ax, xs, values, width, lo, hi, **kwargs) -> None:
             ax.annotate(
                 f"{v:.2f}",
                 (x, s),
-                xytext=(0, -3 if s == lo else 3),
+                xytext=(0, 3 if s == lo else -3),
                 textcoords="offset points",
                 ha="center",
-                va="top" if s == lo else "bottom",
+                va="bottom" if s == lo else "top",
                 fontsize=7,
                 rotation=90,
                 color=GROUND_TRUTH_COLOR,
+                bbox={"boxstyle": "round,pad=0.15", "fc": "white", "ec": "none"},
             )
 
 
@@ -261,13 +263,14 @@ def _capped_bars(ax, xs, capped, raw, width, color, lo, hi) -> None:
                 ax.annotate(
                     f"{r:.2f}",
                     (x, hi),
-                    xytext=(0, 3),
+                    xytext=(0, -3),
                     textcoords="offset points",
                     ha="center",
-                    va="bottom",
+                    va="top",
                     fontsize=7,
                     rotation=90,
                     color=GROUND_TRUTH_COLOR,
+                    bbox={"boxstyle": "round,pad=0.15", "fc": "white", "ec": "none"},
                 )
 
 
@@ -983,12 +986,18 @@ def main(argv=None) -> int:
     if not records:
         logger.warning("no records in %s", args.run_dir)
         return 1
+    out_dir = args.out_dir or os.path.join(args.run_dir, "figures")
     write_table(records, os.path.join(args.run_dir, "rpl", "records.csv"))
-    plot_records(
-        records,
-        args.out_dir or os.path.join(args.run_dir, "figures"),
-        args.feasibility_cutoff,
-    )
+    plot_records(records, out_dir, args.feasibility_cutoff)
+    # The example figures also need job A's datasets and responses.
+    from .example_plots import plot_run_examples
+    from .rpl_job import dataset_ids
+    from .run_directory import RunDirectory
+
+    run = RunDirectory(args.run_dir)
+    fit = run.read_settings().get("fit")
+    if fit is not None:
+        plot_run_examples(run, dataset_ids(fit), fit["surrogates"], out_dir)
     return 0
 
 
