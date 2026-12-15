@@ -56,3 +56,50 @@ def test_input_dimension_mismatch():
         ResponseDataset.from_substrate(
             RandomMLPSubstrate(n_inputs=3), StimulusSet(seed=0)
         )
+
+
+def _repeated_dataset(repeats=3):
+    """
+    A dataset of repeated stimuli whose response is the stimulus id plus the
+    pass index, so views can be checked exactly.
+    """
+    from stepping_stones.substrate import BlockRecording
+
+    stimuli = StimulusSet(seed=1, n_train=4, n_test=2, block_size=2, repeats=repeats)
+    z = (stimuli.stimulus_id + stimuli.repeat)[:, None] * np.ones((1, 3))
+    blocks = [
+        BlockRecording(block=b, z=z[stimuli.block_rows(b)])
+        for b in range(stimuli.n_blocks)
+    ]
+    return ResponseDataset.from_blocks({"kind": "test"}, stimuli, blocks, "test-d1")
+
+
+def test_repeat_views():
+    from stepping_stones.dataset import repeat_view
+
+    ds = _repeated_dataset(3)
+    plain = StimulusSet(seed=1, n_train=4, n_test=2, block_size=2)
+    single = repeat_view(ds, "single")
+    assert np.array_equal(single.X, plain.X)
+    assert np.array_equal(single.block, plain.block)
+    assert single.z_gt[:, 0].tolist() == list(range(6))
+    assert single.header["stimuli"] == plain.describe()
+    assert single.header["derived"] == {"repeats": 3, "view": "single"}
+    mean = repeat_view(ds, "mean")
+    # Passes 0, 1 and 2 add 0, 1 and 2 to the stimulus id: mean adds 1.
+    assert mean.z_gt[:, 0].tolist() == [i + 1.0 for i in range(6)]
+    with pytest.raises(ValueError, match="repeated"):
+        repeat_view(single, "mean")
+
+
+def test_training_subset_keeps_whole_blocks_and_the_test_set(dataset):
+    from stepping_stones.dataset import training_subset
+
+    block_size = int(np.count_nonzero(dataset.block == 0))
+    sub = training_subset(dataset, 2 * block_size)
+    assert len(sub.train_rows) == 2 * block_size
+    assert np.array_equal(sub.z_gt[sub.test_rows], dataset.z_gt[dataset.test_rows])
+    assert sub.header["stimuli"] == dataset.header["stimuli"]
+    assert sub.header["derived"] == {"n_train": 2 * block_size}
+    with pytest.raises(ValueError, match="multiple"):
+        training_subset(dataset, block_size + 1)

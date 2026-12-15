@@ -197,6 +197,14 @@ class ResponseDataset:
             header = json.loads(f.attrs["header"])
         return cls(**arrays, header=header)
 
+    @staticmethod
+    def load_header(path: str | os.PathLike) -> dict:
+        """
+        The provenance header of a saved dataset, without its arrays.
+        """
+        with h5py.File(path, "r") as f:
+            return json.loads(f.attrs["header"])
+
     def equals(self, other: "ResponseDataset") -> bool:
         """True when every array (with dtype and shape) and the header agree."""
         for fd in fields(self):
@@ -210,3 +218,100 @@ class ResponseDataset:
             elif a.dtype != b.dtype or a.shape != b.shape or not np.array_equal(a, b):
                 return False
         return True
+
+
+VIEWS = ("single", "mean")
+
+
+def repeat_view(dataset: ResponseDataset, view: str) -> ResponseDataset:
+    """
+    A dataset of one row per distinct stimulus, from a dataset whose
+    stimuli are presented several times (``StimulusSet(repeats=...)``).
+
+    The rows, blocks and split are those of the same stimulus set without
+    repeats, so jobs set up without repeats accept the result.
+
+    Args:
+        dataset: A dataset with repeated stimuli.
+        view: ``"single"`` keeps the first presentation of each stimulus, a
+            single-trial dataset; ``"mean"`` averages the responses (and
+            binned counts) over the presentations.
+
+    Returns:
+        The view, with ``{"repeats": ..., "view": ...}`` under ``derived``
+        in its header.
+    """
+    if view not in VIEWS:
+        raise ValueError(f"view must be one of {VIEWS}, not {view!r}")
+    stimuli = StimulusSet(**dataset.header["stimuli"])
+    if stimuli.repeats < 2:
+        raise ValueError("repeat_view needs a dataset with repeated stimuli")
+    base = StimulusSet(**{**stimuli.describe(), "repeats": 1})
+    first = np.flatnonzero(stimuli.repeat == 0)
+    # The first pass presents the stimuli in their original order.
+    assert np.array_equal(stimuli.stimulus_id[first], np.arange(base.n_stimuli))
+
+    def per_stimulus(a: np.ndarray | None) -> np.ndarray | None:
+        if a is None:
+            return None
+        if view == "single":
+            return a[first]
+        out = np.zeros((base.n_stimuli, *a.shape[1:]))
+        np.add.at(out, stimuli.stimulus_id, a)
+        return out / stimuli.repeats
+
+    header = {
+        **dataset.header,
+        "stimuli": base.describe(),
+        "derived": {
+            **dataset.header.get("derived", {}),
+            "repeats": stimuli.repeats,
+            "view": view,
+        },
+    }
+    return ResponseDataset(
+        X=base.X,
+        block=base.block,
+        train_mask=base.train_mask,
+        z_gt=per_stimulus(dataset.z_gt),
+        counts=per_stimulus(dataset.counts),
+        actions=None if dataset.actions is None else dataset.actions[first],
+        onsets=None if dataset.onsets is None else dataset.onsets[first],
+        header=header,
+    )
+
+
+def training_subset(dataset: ResponseDataset, n_train: int) -> ResponseDataset:
+    """
+    The dataset with only its first ``n_train`` training stimuli (whole
+    blocks) and all its test stimuli, for learning curves.
+
+    The header keeps the full stimulus set, so jobs set up for the full set
+    accept the result, and records ``{"n_train": ...}`` under ``derived``.
+    """
+    rows = dataset.train_rows
+    block_size = int(np.count_nonzero(dataset.block == dataset.block[0]))
+    if n_train <= 0 or n_train > len(rows) or n_train % block_size:
+        raise ValueError(
+            f"n_train={n_train} must be a multiple of the block size "
+            f"{block_size}, up to {len(rows)}"
+        )
+    keep = np.concatenate([rows[:n_train], dataset.test_rows])
+
+    def take(a: np.ndarray | None) -> np.ndarray | None:
+        return None if a is None else a[keep]
+
+    header = {
+        **dataset.header,
+        "derived": {**dataset.header.get("derived", {}), "n_train": int(n_train)},
+    }
+    return ResponseDataset(
+        X=dataset.X[keep],
+        block=dataset.block[keep],
+        train_mask=dataset.train_mask[keep],
+        z_gt=dataset.z_gt[keep],
+        counts=take(dataset.counts),
+        actions=take(dataset.actions),
+        onsets=take(dataset.onsets),
+        header=header,
+    )

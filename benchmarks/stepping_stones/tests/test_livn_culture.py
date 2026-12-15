@@ -202,3 +202,12 @@ def test_field_limit_is_enforced():
     c = _culture(amplitude_range=(5.0, 400.0))
     with pytest.raises(ValueError, match="1000 mV"):
         c.simulate(np.array([[1.0, 1.0]]), 0)
+
+
+def test_calibration_layouts_parse():
+    from stepping_stones.calibrate import parse_layout
+
+    assert parse_layout("4x36") == (4, 36)
+    assert parse_layout("1X144") == (1, 144)
+    with pytest.raises(ValueError):
+        parse_layout("0x8")

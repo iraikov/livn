@@ -95,6 +95,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--n-test", type=int, default=300)
     p.add_argument("--block-size", type=int, default=50)
     p.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="presentations of each stimulus; with more than 1, run only the "
+        "data phase and fit views made with derive_dataset --view",
+    )
+    p.add_argument(
         "--surrogates",
         nargs="+",
         default=["RidgeStatic", "MLPStatic"],
@@ -161,6 +168,7 @@ def datasets_from_args(
                 n_train=args.n_train,
                 n_test=args.n_test,
                 block_size=args.block_size,
+                repeats=args.repeats,
             )
             out.append((dataset_id(substrate, seed), substrate, stimuli))
     return out
@@ -177,6 +185,8 @@ def settings_from_args(args: argparse.Namespace) -> dict:
             "n_train": args.n_train,
             "n_test": args.n_test,
             "block_size": args.block_size,
+            # Only when used, so settings without repeats read as before.
+            **({"repeats": args.repeats} if args.repeats > 1 else {}),
         },
         "surrogates": list(args.surrogates),
         "grids": {name: surrogates.get(name).grid() for name in args.surrogates},
@@ -200,6 +210,7 @@ class DataPhase:
         for did, substrate, stimuli in datasets:
             description = substrate.describe()
             if self.run.has_dataset(did):
+                self.run.check_dataset(did, description, stimuli.describe())
                 continue
             self.run.start_blocks(
                 did, {"substrate": description, "stimuli": stimuli.describe()}
@@ -262,6 +273,14 @@ class FitPhase:
             if not self.run.has_dataset(did):
                 logger.warning("%s: dataset not written yet; fitting skipped", did)
                 continue
+            header = ResponseDataset.load_header(self.run.dataset_path(did))
+            if header["stimuli"].get("repeats", 1) > 1:
+                # Repeats of one stimulus in different blocks would put the
+                # same stimulus in both the fit and validation folds.
+                raise ValueError(
+                    f"{did} presents each stimulus several times; fit a view of "
+                    "it instead (python -m stepping_stones.derive_dataset --view)"
+                )
             for name in names:
                 group = group_name(name, did)
                 entry = self.manifest["groups"].setdefault(

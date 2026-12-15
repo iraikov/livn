@@ -36,8 +36,8 @@ correction the surrogate readout's prediction still needs.
 | `seeds.py` | independent random streams, `SeedSequence(seed, spawn_key=key)` |
 | `substrate.py` | `Substrate` protocol, `BlockRecording`, `RandomMLPSubstrate` (tests and development only) |
 | `livn_culture.py` | `LivnCulture`: a livn predefined system stimulated through its MEA; windowed responses and `derive_dataset` |
-| `stimulus.py` | `StimulusSet`: stimuli on `[-1, 1]^n`, recording blocks, train/test split |
-| `dataset.py` | `ResponseDataset`, stored as one HDF5 file |
+| `stimulus.py` | `StimulusSet`: stimuli on `[-1, 1]^n`, recording blocks, train/test split, optional repeats |
+| `dataset.py` | `ResponseDataset`, stored as one HDF5 file; views of repeated stimuli, training subsets |
 | `targets.py` | `TargetSpec` and the families of levels 2, 3, 4, 5 and CS |
 | `readout.py` | `Readout`, `ReducedRankReadout`, `ReadoutResult` |
 | `validation.py` | `BlockKFold`, `FoldResult`, `Selection`, `select()` |
@@ -51,7 +51,9 @@ correction the surrogate readout's prediction still needs.
 | `tasks.py` | distwq task functions: `simulate_block`, `fit_fold`, `refit`, `rpl_eval` |
 | `fit_job.py` | job A: datasets and surrogate fits, in parallel |
 | `rpl_job.py` | job B: readouts and RPL on every fitted surrogate, in parallel |
-| `derive_dataset.py` | derives datasets into a new run: other response windows |
+| `derive_dataset.py` | derives datasets into a new run: other response windows, views of repeated stimuli, training subsets |
+| `calibrate.py` | throughput of livn simulations for layouts of processes x threads |
+| `vista/` | Slurm scripts for TACC Vista (see `vista/README.md`) |
 | `plots.py` | figures and the summary table, drawn from the records |
 | `example_plots.py` | example inputs and responses: ground truth next to each surrogate |
 
@@ -176,10 +178,18 @@ with several threads each give the most throughput there. The short protocol abo
 (360 stimuli of 0.8 s) takes about 80 minutes with one eight-thread worker. The tests
 of `LivnCulture` that simulate run only when livn's checkout is on `PYTHONPATH`.
 
+With `--repeats R`, job A presents every stimulus `R` times (in passes, each in its
+own order) to measure trial-to-trial variation; such a dataset is not fitted directly
+(repeats of one stimulus would fall in different folds), but through its views:
+`derive_dataset --view single` (first presentations) and `--view mean` (averages over
+presentations). `--train-subset N` keeps the first `N` training stimuli, for learning
+curves. Long runs belong on Vista (`vista/README.md`).
+
 Since the binned counts are kept, a dataset can be given other response windows
 without simulating again. `derive_dataset` writes the recomputed datasets into a new
 run directory; job A started there with the same culture options and the same
-`--response-edges` finds them and only fits the surrogates:
+`--response-edges` finds them and only fits the surrogates (it refuses a dataset made
+with other settings):
 
 ```bash
 python -m stepping_stones.derive_dataset --from-run RUN --to-run RUN2 \

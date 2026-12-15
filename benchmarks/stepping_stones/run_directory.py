@@ -181,6 +181,21 @@ class RunDirectory:
     def load_dataset(self, dataset_id: str) -> ResponseDataset:
         return ResponseDataset.load(self.dataset_path(dataset_id))
 
+    def check_dataset(self, dataset_id: str, substrate: dict, stimuli: dict) -> None:
+        """
+        Raise :class:`SettingsMismatch` unless the stored dataset was made
+        from this substrate description and stimulus set, for example when
+        a dataset derived with other response windows is put in the run.
+        """
+        header = ResponseDataset.load_header(self.dataset_path(dataset_id))
+        for name, expected in (("substrate", substrate), ("stimuli", stimuli)):
+            stored = header.get(name)
+            if stored != json.loads(json.dumps(expected)):
+                raise SettingsMismatch(
+                    f"{self.dataset_path(dataset_id)}: its {name} {stored} "
+                    f"differs from this job's {expected}"
+                )
+
     def blocks_dir(self, dataset_id: str) -> str:
         return os.path.join(self.data_dir, f"{dataset_id}.blocks")
 

@@ -82,6 +82,13 @@ def test_blocks_made_with_other_settings_are_refused(tmp_path):
         run_fit(tmp_path, "--noise-sd", "0.1")
 
 
+def test_finished_datasets_made_with_other_settings_are_refused(tmp_path):
+    run_fit(tmp_path, "--phases", "data")
+    os.remove(RunDirectory(tmp_path).settings_path)
+    with pytest.raises(SettingsMismatch, match="substrate"):
+        run_fit(tmp_path, "--noise-sd", "0.1")
+
+
 class _Broken:
     """
     A surrogate whose fit always raises.
@@ -121,3 +128,34 @@ def test_failing_task_is_recorded_and_others_finish(monkeypatch, tmp_path):
     assert all("broken on purpose" in f["error"] for f in manifest["failures"])
     run_rpl(tmp_path)
     assert {key[1] for key in records(tmp_path)} == {"RidgeStatic"}
+
+
+def test_fitting_repeated_stimuli_is_refused(tmp_path):
+    run_fit(tmp_path, "--repeats", "2", "--phases", "data")
+    with pytest.raises(ValueError, match="view"):
+        run_fit(tmp_path, "--repeats", "2", "--phases", "fit")
+
+
+def test_views_and_subsets_are_fitted_with_the_plain_options(tmp_path):
+    from stepping_stones import derive_dataset
+
+    def derive(source: str, target: str, *options: str) -> None:
+        derive_dataset.main(
+            [
+                "--from-run",
+                str(tmp_path / source),
+                "--to-run",
+                str(tmp_path / target),
+                *options,
+                "--log-level",
+                "WARNING",
+            ]
+        )
+
+    run_fit(tmp_path / "rep", "--repeats", "2", "--phases", "data")
+    for view in ("single", "mean"):
+        derive("rep", view, "--view", view)
+        assert run_fit(tmp_path / view)["submitted"] > 0
+    derive("single", "sub", "--train-subset", "60")
+    assert run_fit(tmp_path / "sub")["submitted"] > 0
+    assert dataset(tmp_path / "sub").train_mask.sum() == 60
