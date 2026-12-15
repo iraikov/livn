@@ -18,16 +18,19 @@ def test_registry():
 def test_ridge_static(small_dataset):
     ds = small_dataset
     m = RidgeStatic(seed=0)
-    res = m.fit(ds, ds.train_rows, {"alpha": 1.0}, validate_rows=ds.test_rows)
+    res = m.fit(ds, ds.train_indices, {"alpha": 1.0}, validate_rows=ds.test_indices)
     assert np.isfinite(res.best_loss) and res.best_step == 0
-    assert m.response(ds, ds.test_rows).shape == (len(ds.test_rows), ds.z_gt.shape[1])
+    assert m.response(ds, ds.test_indices).shape == (
+        len(ds.test_indices),
+        ds.z_gt.shape[1],
+    )
     with pytest.raises(RuntimeError):
-        RidgeStatic().response(ds, ds.test_rows)
+        RidgeStatic().response(ds, ds.test_indices)
 
 
 def test_mlp_static_validation_and_fixed_length(small_dataset):
     ds = small_dataset
-    tr, va = ds.train_rows[:80], ds.train_rows[80:]
+    tr, va = ds.train_indices[:80], ds.train_indices[80:]
     config = {"alpha": 1e-4, "max_epochs": 40}
     a = MLPStatic(seed=3).fit(ds, tr, config, validate_rows=va)
     assert len(a.curve) == 40 and 1 <= a.best_step <= 40
@@ -44,9 +47,11 @@ def test_same_seed_same_start(small_dataset):
     ds = small_dataset
     config = MLPStatic.with_length({"alpha": 1e-4}, 1)
     m1, m2 = MLPStatic(seed=11), MLPStatic(seed=11)
-    m1.fit(ds, ds.train_rows, config)
-    m2.fit(ds, ds.train_rows, config)
-    assert np.array_equal(m1.response(ds, ds.test_rows), m2.response(ds, ds.test_rows))
+    m1.fit(ds, ds.train_indices, config)
+    m2.fit(ds, ds.train_indices, config)
+    assert np.array_equal(
+        m1.response(ds, ds.test_indices), m2.response(ds, ds.test_indices)
+    )
 
 
 def test_cross_fit(small_dataset):
@@ -54,7 +59,7 @@ def test_cross_fit(small_dataset):
     fit = cross_fit(RidgeStatic, ds, seed=0)
     assert len(fit.folds) == 3 * len(RidgeStatic.grid())
     assert fit.z_insample.shape == ds.z_gt.shape == fit.z_crossfit.shape
-    te, tr = ds.test_rows, ds.train_rows
+    te, tr = ds.test_indices, ds.train_indices
     assert np.array_equal(fit.z_insample[te], fit.z_crossfit[te])
     assert not np.allclose(fit.z_insample[tr], fit.z_crossfit[tr])
     chosen = [r for r in fit.folds if r.config == fit.selection.config]

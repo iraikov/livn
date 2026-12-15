@@ -9,9 +9,9 @@ def test_shape_range_and_split():
     assert s.X.shape == (900, 2)
     assert s.X.min() >= -1 and s.X.max() <= 1
     assert s.n_blocks == 18 and s.n_train_blocks == 12
-    assert len(s.train_rows) == 600 and len(s.test_rows) == 300
-    assert set(s.block[s.train_rows]) == set(range(12))
-    assert set(s.block[s.test_rows]) == set(range(12, 18))
+    assert len(s.train_indices) == 600 and len(s.test_indices) == 300
+    assert set(s.block[s.train_indices]) == set(range(12))
+    assert set(s.block[s.test_indices]) == set(range(12, 18))
     assert np.array_equal(s.block_rows(2), np.arange(100, 150))
 
 

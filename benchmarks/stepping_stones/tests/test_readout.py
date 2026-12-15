@@ -8,7 +8,7 @@ from stepping_stones.readout import r2
 
 def test_fit_matches_sklearn_on_standardized_data(dataset):
     y = dataset.X[:, 0] ** 2
-    tr = dataset.train_rows
+    tr = dataset.train_indices
     fit = Readout(alphas=(2.0,)).fit(dataset.z_gt, y, dataset.block, tr)
     z = dataset.z_gt
     zs = (z - z[tr].mean(0)) / z[tr].std(0)
@@ -25,14 +25,19 @@ def test_alpha_chosen_per_representation_and_scale_free(dataset, rng):
         dataset.z_gt * 1000.0,
         y,
         dataset.block,
-        dataset.train_rows,
-        dataset.test_rows,
+        dataset.train_indices,
+        dataset.test_indices,
     )
     assert a.r2_gt == pytest.approx(a.r2_sur)
     assert a.retention[0] == pytest.approx(1.0)
     noisy = dataset.z_gt + rng.normal(0, 0.5, dataset.z_gt.shape)
     b = ro.fit_pair(
-        dataset.z_gt, noisy, y, dataset.block, dataset.train_rows, dataset.test_rows
+        dataset.z_gt,
+        noisy,
+        y,
+        dataset.block,
+        dataset.train_indices,
+        dataset.test_indices,
     )
     assert b.alpha_sur >= b.alpha_gt
     assert b.r2_sur[0] < b.r2_gt[0]
@@ -47,8 +52,8 @@ def test_feasibility_flag(dataset):
             dataset.z_gt,
             specs[name].values(dataset.X),
             dataset.block,
-            dataset.train_rows,
-            dataset.test_rows,
+            dataset.train_indices,
+            dataset.test_indices,
         )
         assert bool(res.feasible[0]) is feasible
 
@@ -56,7 +61,7 @@ def test_feasibility_flag(dataset):
 def test_reduced_rank_full_rank_equals_independent(dataset):
     spec = level_specs("5", 0)[0]
     Y = spec.values(dataset.X)
-    args = (dataset.block, dataset.train_rows)
+    args = (dataset.block, dataset.train_indices)
     full = ReducedRankReadout(rank=5, alphas=(3.0,)).fit(dataset.z_gt, Y, *args)
     for k in range(5):
         single = Readout(alphas=(3.0,)).fit(dataset.z_gt, Y[:, k], *args)
@@ -70,10 +75,10 @@ def test_reduced_rank_full_rank_equals_independent(dataset):
 def test_reduced_rank_has_the_requested_rank(dataset):
     Y = level_specs("5", 0)[0].values(dataset.X)
     fit = ReducedRankReadout(rank=3).fit(
-        dataset.z_gt, Y, dataset.block, dataset.train_rows
+        dataset.z_gt, Y, dataset.block, dataset.train_indices
     )
     assert np.linalg.matrix_rank(fit.coef, tol=1e-8) == 3
-    tr, te = dataset.train_rows, dataset.test_rows
+    tr, te = dataset.train_indices, dataset.test_indices
     full = ReducedRankReadout(rank=5, alphas=(fit.alpha,)).fit(
         dataset.z_gt, Y, dataset.block, tr
     )

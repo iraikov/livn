@@ -41,7 +41,7 @@ def specs():
 @pytest.fixture(scope="module")
 def responses(dataset):
     rng = np.random.default_rng(99)
-    sd = dataset.z_gt[dataset.train_rows].std(axis=0)
+    sd = dataset.z_gt[dataset.train_indices].std(axis=0)
     out = {
         "oracle": dataset.z_gt,
         "RidgeStatic": cross_fit(RidgeStatic, dataset, seed=0).z_crossfit,
@@ -116,7 +116,12 @@ def test_linear_substrate_reads_linear_targets(evaluator):
     )
     for spec in level_specs("2", 1):
         res = evaluator.readout_for(spec).fit_pair(
-            ds.z_gt, ds.z_gt, spec.values(ds.X), ds.block, ds.train_rows, ds.test_rows
+            ds.z_gt,
+            ds.z_gt,
+            spec.values(ds.X),
+            ds.block,
+            ds.train_indices,
+            ds.test_indices,
         )
         assert res.r2_gt[0] > 0.999
 
@@ -214,10 +219,10 @@ def test_full_rank_shared_readout_equals_independent(dataset):
     from stepping_stones import Readout, ReducedRankReadout
 
     shared = ReducedRankReadout(rank=5, alphas=(1.0,)).fit(
-        dataset.z_gt, Y, dataset.block, dataset.train_rows
+        dataset.z_gt, Y, dataset.block, dataset.train_indices
     )
     for k in range(5):
         single = Readout(alphas=(1.0,)).fit(
-            dataset.z_gt, Y[:, k], dataset.block, dataset.train_rows
+            dataset.z_gt, Y[:, k], dataset.block, dataset.train_indices
         )
         assert np.allclose(shared.coef[:, k], single.coef[:, 0], atol=1e-8)

@@ -76,7 +76,7 @@ def test_activity_figure_with_binned_counts(tmp_path):
 def test_example_choices(small_dataset):
     rows = example_rows(small_dataset)
     assert len(set(rows.tolist())) == 4
-    assert set(rows.tolist()) <= set(small_dataset.test_rows.tolist())
+    assert set(rows.tolist()) <= set(small_dataset.test_indices.tolist())
     channels = shown_electrodes(small_dataset)
     assert len(channels) == 4 and np.all(np.diff(channels) > 0)
 

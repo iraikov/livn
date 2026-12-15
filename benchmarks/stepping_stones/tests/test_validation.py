@@ -5,27 +5,27 @@ from stepping_stones import BlockKFold, FoldResult, select
 
 
 def test_folds_are_contiguous_disjoint_and_cover(stimuli):
-    folds = BlockKFold(stimuli.block, stimuli.train_rows, k=3)
+    folds = BlockKFold(stimuli.block, stimuli.train_indices, k=3)
     seen = []
     for k, (fit_rows, val_rows) in enumerate(folds):
         val_blocks = set(stimuli.block[val_rows])
         assert val_blocks == set(range(4 * k, 4 * k + 4))
         assert not val_blocks & set(stimuli.block[fit_rows])
-        assert set(fit_rows) | set(val_rows) == set(stimuli.train_rows)
-        assert not set(val_rows) & set(stimuli.test_rows)
+        assert set(fit_rows) | set(val_rows) == set(stimuli.train_indices)
+        assert not set(val_rows) & set(stimuli.test_indices)
         seen.extend(val_rows)
-    assert sorted(seen) == list(stimuli.train_rows)
+    assert sorted(seen) == list(stimuli.train_indices)
 
 
 def test_split_is_fixed(stimuli):
-    a = [v for _, v in BlockKFold(stimuli.block, stimuli.train_rows, 3)]
-    b = [v for _, v in BlockKFold(stimuli.block, stimuli.train_rows, 3)]
+    a = [v for _, v in BlockKFold(stimuli.block, stimuli.train_indices, 3)]
+    b = [v for _, v in BlockKFold(stimuli.block, stimuli.train_indices, 3)]
     assert all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
 
 
 def test_rejects_bad_k(stimuli):
     with pytest.raises(ValueError):
-        BlockKFold(stimuli.block, stimuli.train_rows, k=13)
+        BlockKFold(stimuli.block, stimuli.train_indices, k=13)
 
 
 def _r(fold, config, step, loss, failed=False):

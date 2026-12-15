@@ -19,14 +19,17 @@ class BlockKFold:
 
     Args:
         block: Block index of every row of the dataset.
-        train_rows: Rows available for fitting; test rows are never used.
+        train_indices: Indices of the rows available for fitting; test
+            rows are never used.
         k: Number of folds.
     """
 
-    def __init__(self, block: np.ndarray, train_rows: np.ndarray, k: int = 3) -> None:
+    def __init__(
+        self, block: np.ndarray, train_indices: np.ndarray, k: int = 3
+    ) -> None:
         self.block = np.asarray(block)
-        self.train_rows = np.asarray(train_rows)
-        blocks = np.unique(self.block[self.train_rows])
+        self.train_indices = np.asarray(train_indices)
+        blocks = np.unique(self.block[self.train_indices])
         if k < 2 or k > len(blocks):
             raise ValueError(
                 f"k={k} folds need 2 <= k <= {len(blocks)} training blocks"
@@ -39,8 +42,8 @@ class BlockKFold:
 
     def split(self, fold: int) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(fit_rows, val_rows)`` of fold ``fold``."""
-        held = np.isin(self.block[self.train_rows], self.fold_blocks[fold])
-        fit_rows, val_rows = self.train_rows[~held], self.train_rows[held]
+        held = np.isin(self.block[self.train_indices], self.fold_blocks[fold])
+        fit_rows, val_rows = self.train_indices[~held], self.train_indices[held]
         assert not set(self.block[fit_rows]) & set(self.block[val_rows])
         return fit_rows, val_rows
 

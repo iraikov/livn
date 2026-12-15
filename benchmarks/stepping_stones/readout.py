@@ -134,26 +134,27 @@ class Readout:
         return self._solve(zs, ys, alpha)
 
     def fit(
-        self, z: np.ndarray, y: np.ndarray, block: np.ndarray, train_rows: np.ndarray
+        self, z: np.ndarray, y: np.ndarray, block: np.ndarray, train_indices: np.ndarray
     ) -> LinearFit:
         """
-        Choose the penalty on block folds of ``train_rows`` and fit on all of
+        Choose the penalty on block folds of ``train_indices`` and fit on all of
         them.
 
         Args:
             z: Responses, shape ``(N, C)``.
             y: Targets, shape ``(N,)`` or ``(N, K)``.
             block: Block index of every row.
-            train_rows: Rows used for fitting and for choosing the penalty.
+            train_indices: Indices of the rows used for fitting and for
+                choosing the penalty.
 
         Returns:
             The fitted readout, in the original units of ``z`` and ``y``.
         """
         z, y = np.asarray(z, dtype=float), _as_2d(y)
-        zm, zsd = _standardizer(z[train_rows])
-        ym, ysd = _standardizer(y[train_rows])
+        zm, zsd = _standardizer(z[train_indices])
+        ym, ysd = _standardizer(y[train_indices])
         zs, ys = (z - zm) / zsd, (y - ym) / ysd
-        folds = BlockKFold(block, train_rows, self.n_folds)
+        folds = BlockKFold(block, train_indices, self.n_folds)
         cv_loss = {}
         for alpha in self.alphas:
             losses = []
@@ -163,7 +164,7 @@ class Readout:
                 losses.append(float(np.mean((ys[val_rows] - pred) ** 2)))
             cv_loss[alpha] = float(np.mean(losses))
         alpha = min(cv_loss, key=lambda a: (cv_loss[a], a))
-        B, z0, y0 = self._fit_standardized(zs[train_rows], ys[train_rows], alpha)
+        B, z0, y0 = self._fit_standardized(zs[train_indices], ys[train_indices], alpha)
         coef = (B / zsd[:, None]) * ysd[None, :]
         intercept = ym + (y0 - (z0 + zm / zsd) @ B) * ysd
         return LinearFit(alpha=alpha, coef=coef, intercept=intercept, cv_loss=cv_loss)
@@ -174,29 +175,30 @@ class Readout:
         z_sur: np.ndarray,
         y: np.ndarray,
         block: np.ndarray,
-        train_rows: np.ndarray,
-        test_rows: np.ndarray,
+        train_indices: np.ndarray,
+        test_indices: np.ndarray,
     ) -> ReadoutResult:
         """
         Fit and score the ground-truth and surrogate readouts of ``y``.
 
         Each representation gets its own standardization and penalty. Both
-        readouts are fitted on ``train_rows`` and scored on ``test_rows``.
+        readouts are fitted on ``train_indices`` and scored on ``test_indices``.
 
         Args:
             z_gt: Ground-truth responses for every row.
             z_sur: Surrogate responses for every row.
             y: Targets, shape ``(N,)`` or ``(N, K)``.
             block: Block index of every row.
-            train_rows: Rows for fitting and for choosing the penalties.
-            test_rows: Rows for scoring.
+            train_indices: Indices of the rows for fitting and for choosing
+                the penalties.
+            test_indices: Indices of the rows for scoring.
         """
         y2 = _as_2d(y)
-        fit_gt = self.fit(z_gt, y2, block, train_rows)
-        fit_sur = self.fit(z_sur, y2, block, train_rows)
+        fit_gt = self.fit(z_gt, y2, block, train_indices)
+        fit_sur = self.fit(z_sur, y2, block, train_indices)
         y_gt, y_sur = fit_gt.predict(z_gt), fit_sur.predict(z_sur)
-        r2_gt = r2(y2[test_rows], y_gt[test_rows])
-        r2_sur = r2(y2[test_rows], y_sur[test_rows])
+        r2_gt = r2(y2[test_indices], y_gt[test_indices])
+        r2_sur = r2(y2[test_indices], y_sur[test_indices])
         with np.errstate(divide="ignore", invalid="ignore"):
             retention = np.where(r2_gt > 0.0, r2_sur / r2_gt, np.nan)
         return ReadoutResult(

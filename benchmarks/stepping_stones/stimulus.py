@@ -107,11 +107,13 @@ class StimulusSet:
         return self.block < self.n_train_blocks
 
     @property
-    def train_rows(self) -> np.ndarray:
+    def train_indices(self) -> np.ndarray:
+        """Row indices of the training stimuli, in increasing order."""
         return np.flatnonzero(self.train_mask)
 
     @property
-    def test_rows(self) -> np.ndarray:
+    def test_indices(self) -> np.ndarray:
+        """Row indices of the test stimuli, in increasing order."""
         return np.flatnonzero(~self.train_mask)
 
     def block_rows(self, block: int) -> np.ndarray:

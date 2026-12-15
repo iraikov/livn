@@ -539,7 +539,7 @@ class RPLEvaluator:
             seed: Dataset seed; the residual and shuffle seeds derive from it
                 and the target, so they do not depend on run order.
         """
-        train, test = dataset.train_rows, dataset.test_rows
+        train, test = dataset.train_indices, dataset.test_indices
         y = spec.values(dataset.X)
         y = y[:, None] if y.ndim == 1 else y
         mean, sd = y[train].mean(axis=0), y[train].std(axis=0)

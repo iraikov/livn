@@ -7,7 +7,7 @@ from stepping_stones import RandomMLPSubstrate, ResponseDataset, StimulusSet
 def test_from_substrate(dataset, substrate, stimuli):
     assert dataset.z_gt.shape == (900, 16)
     assert np.allclose(dataset.z_gt, substrate.respond(stimuli.X))
-    assert np.array_equal(dataset.train_rows, stimuli.train_rows)
+    assert np.array_equal(dataset.train_indices, stimuli.train_indices)
     assert dataset.header["substrate"]["kind"] == "RandomMLPSubstrate"
 
 
@@ -97,8 +97,10 @@ def test_training_subset_keeps_whole_blocks_and_the_test_set(dataset):
 
     block_size = int(np.count_nonzero(dataset.block == 0))
     sub = training_subset(dataset, 2 * block_size)
-    assert len(sub.train_rows) == 2 * block_size
-    assert np.array_equal(sub.z_gt[sub.test_rows], dataset.z_gt[dataset.test_rows])
+    assert len(sub.train_indices) == 2 * block_size
+    assert np.array_equal(
+        sub.z_gt[sub.test_indices], dataset.z_gt[dataset.test_indices]
+    )
     assert sub.header["stimuli"] == dataset.header["stimuli"]
     assert sub.header["derived"] == {"n_train": 2 * block_size}
     with pytest.raises(ValueError, match="multiple"):

@@ -57,7 +57,7 @@ def example_rows(dataset: ResponseDataset) -> np.ndarray:
     Test rows of four example stimuli, the nearest test stimulus to each
     corner of :data:`EXAMPLE_TARGETS` (first two inputs only).
     """
-    test = dataset.test_rows
+    test = dataset.test_indices
     xy = dataset.X[test, :2]
     rows = []
     for target in EXAMPLE_TARGETS:
@@ -260,7 +260,7 @@ def plot_example_stimuli(
         fig.clf()
         grid = fig.add_gridspec(2, 3, width_ratios=(1.1, 1.0, 1.0))
         ax = fig.add_subplot(grid[:, 0])
-        train, test = dataset.train_rows, dataset.test_rows
+        train, test = dataset.train_indices, dataset.test_indices
         ax.scatter(*dataset.X[train, :2].T, s=8, color=MUTED_TEXT, label="training")
         ax.scatter(
             *dataset.X[test, :2].T,
@@ -371,7 +371,7 @@ def plot_agreement(
     """
     names = surrogate_order(responses)
     colors = surrogate_colors(names)
-    test = dataset.test_rows
+    test = dataset.test_indices
     truth = dataset.z_gt[test]
     lo, hi = float(truth.min()), float(truth.max())
     pad = 0.05 * (hi - lo or 1.0)

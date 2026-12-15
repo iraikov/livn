@@ -71,9 +71,9 @@ def fit_fold(
         fold: Index of the held-out fold.
         n_folds: Number of block folds.
     """
-    fit_rows, val_rows = BlockKFold(dataset.block, dataset.train_rows, n_folds).split(
-        fold
-    )
+    fit_rows, val_rows = BlockKFold(
+        dataset.block, dataset.train_indices, n_folds
+    ).split(fold)
     model = surrogate_cls(seed=surrogate_seed(seed, surrogate_cls.name, config))
     fit = model.fit(dataset, fit_rows, config, validate_rows=val_rows)
     z_val = None if fit.failed else model.response(dataset, val_rows)
@@ -113,7 +113,7 @@ def refit(
     """
     model = surrogate_cls(seed=surrogate_seed(seed, surrogate_cls.name, config))
     result = model.fit(
-        dataset, dataset.train_rows, surrogate_cls.with_length(config, length)
+        dataset, dataset.train_indices, surrogate_cls.with_length(config, length)
     )
     if result.failed:
         raise RuntimeError(f"{surrogate_cls.name} refit diverged")

@@ -79,11 +79,13 @@ class ResponseDataset:
             raise ValueError("a block holds both training and test stimuli")
 
     @property
-    def train_rows(self) -> np.ndarray:
+    def train_indices(self) -> np.ndarray:
+        """Row indices of the training stimuli, in increasing order."""
         return np.flatnonzero(self.train_mask)
 
     @property
-    def test_rows(self) -> np.ndarray:
+    def test_indices(self) -> np.ndarray:
+        """Row indices of the test stimuli, in increasing order."""
         return np.flatnonzero(~self.train_mask)
 
     @property
@@ -289,14 +291,14 @@ def training_subset(dataset: ResponseDataset, n_train: int) -> ResponseDataset:
     The header keeps the full stimulus set, so jobs set up for the full set
     accept the result, and records ``{"n_train": ...}`` under ``derived``.
     """
-    rows = dataset.train_rows
+    rows = dataset.train_indices
     block_size = int(np.count_nonzero(dataset.block == dataset.block[0]))
     if n_train <= 0 or n_train > len(rows) or n_train % block_size:
         raise ValueError(
             f"n_train={n_train} must be a multiple of the block size "
             f"{block_size}, up to {len(rows)}"
         )
-    keep = np.concatenate([rows[:n_train], dataset.test_rows])
+    keep = np.concatenate([rows[:n_train], dataset.test_indices])
 
     def take(a: np.ndarray | None) -> np.ndarray | None:
         return None if a is None else a[keep]
