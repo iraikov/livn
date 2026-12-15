@@ -43,6 +43,12 @@ class Substrate(Protocol):
         """Return a JSON-serializable description, stored in dataset headers."""
         ...
 
+    def label(self) -> str:
+        """
+        Short name of the system, used in dataset ids.
+        """
+        ...
+
 
 class RandomMLPSubstrate:
     """A frozen random multilayer perceptron used as a known ground truth.
@@ -99,7 +105,16 @@ class RandomMLPSubstrate:
             z = z + rng.normal(0.0, self.noise_sd, z.shape)
         return BlockRecording(block=int(block), z=z)
 
+    def label(self) -> str:
+        """
+        ``RandomMLP-s<seed>``.
+        """
+        return f"RandomMLP-s{self.seed}"
+
     def describe(self) -> dict:
+        """
+        Constructor arguments and kind, enough to rebuild the substrate.
+        """
         return {
             "kind": "RandomMLPSubstrate",
             "n_inputs": self.n_inputs,
@@ -108,3 +123,25 @@ class RandomMLPSubstrate:
             "seed": self.seed,
             "noise_sd": self.noise_sd,
         }
+
+
+def substrate_from_description(description: dict) -> Substrate:
+    """
+    Rebuild a substrate from the output of its ``describe()``.
+
+    This lets a worker process build the same substrate from a small,
+    JSON-serializable dictionary.
+
+    Args:
+        description: Output of ``describe()`` of a known substrate kind.
+    """
+    kind = description.get("kind")
+    if kind == "RandomMLPSubstrate":
+        return RandomMLPSubstrate(
+            n_inputs=description["n_inputs"],
+            hidden_sizes=tuple(description["hidden_sizes"]),
+            n_channels=description["n_channels"],
+            seed=description["seed"],
+            noise_sd=description["noise_sd"],
+        )
+    raise ValueError(f"unknown substrate kind {kind!r}")

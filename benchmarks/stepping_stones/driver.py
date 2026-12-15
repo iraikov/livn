@@ -15,7 +15,7 @@ import os
 import time
 
 from . import plots, surrogates
-from .dataset import ResponseDataset
+from .dataset import ResponseDataset, dataset_id
 from .records import RecordLog
 from .responses import VARIANTS, cross_fit
 from .rpl import RPLEvaluator
@@ -76,8 +76,8 @@ def load_or_build_dataset(args: argparse.Namespace) -> ResponseDataset:
         n_test=args.n_test,
         block_size=args.block_size,
     )
-    dataset_id = f"RandomMLP-s{args.substrate_seed}-d{args.seed}"
-    path = os.path.join(args.run_dir, "data", f"{dataset_id}.h5")
+    name = dataset_id(substrate, args.seed)
+    path = os.path.join(args.run_dir, "data", f"{name}.h5")
     if os.path.exists(path):
         dataset = ResponseDataset.load(path)
         expected = {"substrate": substrate.describe(), "stimuli": stimuli.describe()}
@@ -86,7 +86,7 @@ def load_or_build_dataset(args: argparse.Namespace) -> ResponseDataset:
             raise RuntimeError(f"{path} was made with other settings: {found}")
         logger.info("loaded dataset %s", path)
         return dataset
-    dataset = ResponseDataset.from_substrate(substrate, stimuli, dataset_id=dataset_id)
+    dataset = ResponseDataset.from_substrate(substrate, stimuli, dataset_id=name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     dataset.save(path)
     logger.info("wrote dataset %s", path)

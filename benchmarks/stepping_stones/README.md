@@ -45,6 +45,11 @@ correction the surrogate readout's prediction still needs.
 | `rpl.py` | `ResidualPolicy`, `LambdaTracker`, `RPLEvaluator`, `RPLRecord` |
 | `records.py` | `RecordLog`, JSON lines with resume by key |
 | `driver.py` | serial driver |
+| `run_directory.py` | `RunDirectory`: the files of a run, written atomically, and the settings check |
+| `task_queue.py` | `TaskQueue`, `TaskBudget`: the controller's submission loop for distwq tasks |
+| `tasks.py` | distwq task functions: `simulate_block`, `fit_fold`, `refit`, `rpl_eval` |
+| `fit_job.py` | job A: datasets and surrogate fits, in parallel |
+| `rpl_job.py` | job B: readouts and RPL on every fitted surrogate, in parallel |
 | `plots.py` | figures and the summary table, drawn from the records |
 
 ## Levels
@@ -103,3 +108,35 @@ For each dataset, response variant and level, the figures show:
 
 A summary figure gives the mean retention and integral per level. In retention bars,
 the solid part is the capped value and a hatched part above it is the raw excess.
+
+## Parallel jobs
+
+Job A writes the datasets and fits the surrogates; job B runs the readouts and the
+RPL loop on what job A wrote. Both run on distwq: rank 0 is the controller, every
+other rank is a worker. Launch them with the Open MPI launcher:
+
+```bash
+export PYTHONPATH=$PWD/benchmarks
+/usr/bin/mpirun.openmpi -x PYTHONPATH -n 5 python -m stepping_stones.fit_job --run-dir RUN
+/usr/bin/mpirun.openmpi -x PYTHONPATH -n 5 python -m stepping_stones.rpl_job --run-dir RUN
+```
+
+Both jobs keep everything they finish on disk as soon as it is finished: dataset
+blocks, fold results, refitted responses and records. A job that is stopped or
+killed continues where it left off when submitted again, and a finished job
+submitted again does nothing. `--max-tasks N` stops a job cleanly after N tasks.
+A run directory remembers each job's settings in `run.json`; a job started on it
+with other settings is refused.
+
+Every rank limits its BLAS threads to `--threads` (default 1). The records of
+`MLPStatic` change in the sixth decimal with the thread count, so serial and parallel
+runs agree exactly only at the same count.
+
+Tests of the jobs across ranks (each must pass at 3 and 5 ranks), and of a run killed
+with SIGKILL and resumed:
+
+```bash
+/usr/bin/mpirun.openmpi -x PYTHONPATH -n 3 python -m pytest \
+    benchmarks/stepping_stones/tests/test_mpi_jobs.py
+SS_MPI_LAUNCH=1 python -m pytest benchmarks/stepping_stones/tests/test_kill_resume.py
+```
