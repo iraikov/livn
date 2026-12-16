@@ -11,11 +11,11 @@
 # SS_LIVN_THREADS for the capacity jobs. On a gh node, pass layouts that fit its
 # 72 cores, for example:
 #
-#   sbatch benchmarks/stepping_stones/vista/calibrate.sbatch
-#   sbatch -p gh benchmarks/stepping_stones/vista/calibrate.sbatch 1x72 2x36 4x18 8x9
+#   sbatch benchmarks/stepping_stones/jobscripts/jobscripts/vista/calibrate.sbatch
+#   sbatch -p gh benchmarks/stepping_stones/jobscripts/jobscripts/vista/calibrate.sbatch 1x72 2x36 4x18 8x9
 
 set -euo pipefail
-here=${SLURM_SUBMIT_DIR:-$(pwd)}/benchmarks/stepping_stones/vista
+here=${SLURM_SUBMIT_DIR:-$(pwd)}/benchmarks/stepping_stones/jobscripts/vista
 # shellcheck disable=SC1091
 source "$here/env.sh"
 

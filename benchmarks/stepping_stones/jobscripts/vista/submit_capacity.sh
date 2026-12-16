@@ -2,9 +2,9 @@
 # Submit the capacity experiments on Vista: one job per configuration
 # (default: all in capacity_configs.sh). Run from the livn checkout:
 #
-#   benchmarks/stepping_stones/vista/submit_capacity.sh               # every configuration
-#   benchmarks/stepping_stones/vista/submit_capacity.sh e470 ei470    # some of them
-#   SS_SMOKE=1 benchmarks/stepping_stones/vista/submit_capacity.sh e470 e470-repeats
+#   benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh               # every configuration
+#   benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh e470 ei470    # some of them
+#   SS_SMOKE=1 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh e470 e470-repeats
 #
 # The layout comes from the calibration (calibrate.sbatch):
 # SS_WORKERS_PER_NODE ranks per node (the first rank of the job is the

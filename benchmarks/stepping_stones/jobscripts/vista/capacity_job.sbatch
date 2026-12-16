@@ -4,9 +4,9 @@
 #SBATCH -t 08:00:00
 #SBATCH -o capacity-%x.%j.out
 #
-# One configuration of the capacity experiments from start to finish (see
-# capacity_configs.sh): simulate the dataset, fit the static surrogates, run
-# the benchmark (rpl_job). For the repeated-stimulus configuration, the
+# One configuration of the capacity experiments: simulate the dataset,
+# fit the static surrogates, run the benchmark (rpl_job).
+# For the repeated-stimulus configuration, the
 # single-trial and mean views are then benchmarked separately; for e470,
 # smaller training sets as well. Every step resumes from what is already in
 # its run directory, so a job that hit its time limit is simply submitted
@@ -17,7 +17,7 @@
 
 set -euo pipefail
 config=${1:?usage: capacity_job.sbatch CONFIG}
-here=${SS_HERE:-${SLURM_SUBMIT_DIR:-$(pwd)}/benchmarks/stepping_stones/vista}
+here=${SS_HERE:-${SLURM_SUBMIT_DIR:-$(pwd)}/benchmarks/stepping_stones/jobscripts/vista}
 # shellcheck disable=SC1091
 source "$here/env.sh"
 # shellcheck disable=SC1091

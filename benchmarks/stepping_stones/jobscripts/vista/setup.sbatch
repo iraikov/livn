@@ -6,15 +6,9 @@
 #SBATCH -t 01:00:00
 #SBATCH -o ss-setup.%j.out
 #
-# One-time setup of the stepping-stone jobs on Vista, run after
-# docs/installation/tacc/sync_venv.sh: adds the packages the benchmark needs
-# to the environment, compiles livn's native library into LIVN_CACHE_DIR, and
-# runs the benchmark's tests.
-#
-#   sbatch benchmarks/stepping_stones/vista/setup.sbatch
 
 set -euo pipefail
-here=${SLURM_SUBMIT_DIR:-$(pwd)}/benchmarks/stepping_stones/vista
+here=${SLURM_SUBMIT_DIR:-$(pwd)}/benchmarks/stepping_stones/jobscripts/vista
 # shellcheck disable=SC1091
 source "$here/env.sh"
 set -x

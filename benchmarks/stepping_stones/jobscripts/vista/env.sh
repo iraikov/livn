@@ -1,14 +1,12 @@
-# Environment of the stepping-stone jobs on TACC Vista; sourced by every
-# script in this directory. Each setting can be overridden from the
-# environment before sourcing, which also lets the scripts run on a
-# workstation for brief validation runs.
+# Environment of the stepping-stone jobs on TACC Vista;
+# sourced by every Vista job script.
 
 if command -v module >/dev/null 2>&1; then
     module load gcc/13.2.0 openmpi/5.0.5 phdf5/1.14.4 python3_mpi/3.11.8 cuda/12.5
 fi
 
 # Checkout of livn on the branch that has benchmarks/stepping_stones.
-: "${LIVN_SRC:=$WORK/livn}"
+: "${LIVN_SRC:=$HOME/model/livn}"
 # Python environment made by docs/installation/tacc/sync_venv.sh.
 : "${SS_VENV:=$SCRATCH/venv}"
 # Parent directory of the run directories.

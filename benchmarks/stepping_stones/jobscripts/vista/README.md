@@ -21,7 +21,7 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
    then
 
    ```bash
-   sbatch benchmarks/stepping_stones/vista/setup.sbatch
+   sbatch benchmarks/stepping_stones/jobscripts/vista/setup.sbatch
    ```
 
    It installs `distwq`, `scikit-learn`, `threadpoolctl`, `matplotlib`,
@@ -31,7 +31,7 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
 2. Layout, once per node type:
 
    ```bash
-   sbatch benchmarks/stepping_stones/vista/calibrate.sbatch
+   sbatch benchmarks/stepping_stones/jobscripts/vista/calibrate.sbatch
    ```
 
    The result (`$SS_RUNS/calibration-gg-<job>.json`, and the log) gives the
@@ -39,18 +39,18 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
    each. On an 8-core workstation one 8-thread process gave the most; the
    Grace nodes have not been measured yet.
 
-3. Smoke run, a few minutes per configuration with tiny sizes; check the
+3. Test run, a few minutes per configuration with tiny sizes; check the
    rank placement lines at the top of each log (every worker should have
    more than one core):
 
    ```bash
-   SS_SMOKE=1 benchmarks/stepping_stones/vista/submit_capacity.sh e470 e470-repeats
+   SS_SMOKE=1 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh e470 e470-repeats
    ```
 
 4. The sweep, with the layout from step 2 (example values):
 
    ```bash
-   SS_WORKERS_PER_NODE=9 SS_LIVN_THREADS=16 benchmarks/stepping_stones/vista/submit_capacity.sh
+   SS_WORKERS_PER_NODE=9 SS_LIVN_THREADS=16 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh
    ```
 
    A job that reaches its time limit is submitted again with the same
@@ -93,8 +93,8 @@ under a memory cap:
 
 ```bash
 LIVN_SRC=$PWD SS_VENV=$HOME/venv SS_RUNS=/tmp/ss SS_SMOKE=1 SS_LIVN_THREADS=4 \
-SS_HERE=$PWD/benchmarks/stepping_stones/vista \
+SS_HERE=$PWD/benchmarks/stepping_stones/jobscripts/vista \
 SS_LAUNCH="/usr/bin/mpirun.openmpi --bind-to none -x PYTHONPATH -x LIVN_BACKEND -n 3" \
 systemd-run --user --scope -q -p MemoryMax=24G -p MemorySwapMax=0 \
-    bash benchmarks/stepping_stones/vista/capacity_job.sbatch e470
+    bash benchmarks/stepping_stones/jobscripts/vista/capacity_job.sbatch e470
 ```
