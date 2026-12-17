@@ -7,15 +7,20 @@ fi
 
 # Checkout of livn on the branch that has benchmarks/stepping_stones.
 : "${LIVN_SRC:=$HOME/model/livn}"
-# Python environment made by docs/installation/tacc/sync_venv.sh.
-: "${SS_VENV:=$SCRATCH/venv}"
+# Python environment of these jobs, made by setup.sbatch.
+: "${SS_VENV:=$SCRATCH/venv-livn}"
 # Parent directory of the run directories.
 : "${SS_RUNS:=$SCRATCH/stepping_stones}"
 # Launcher of the parallel jobs.
 : "${SS_LAUNCH:=ibrun}"
 
-# shellcheck disable=SC1091
-source "$SS_VENV/bin/activate"
+if [ -f "$SS_VENV/bin/activate" ]; then
+    # shellcheck disable=SC1091
+    source "$SS_VENV/bin/activate"
+elif [ -z "${SS_SETUP:-}" ]; then
+    echo "error: no Python environment at $SS_VENV; run setup.sbatch first" >&2
+    return 1
+fi
 
 # livn from the checkout comes first, ahead of any copy in the environment.
 export PYTHONPATH="$LIVN_SRC/benchmarks:$LIVN_SRC/src${PYTHONPATH:+:$PYTHONPATH}"

@@ -3,13 +3,13 @@
 Scripts that run the capacity experiments on Vista: the capacity of
 simulated cultures for several networks and stimulus encodings, a noise
 ceiling from repeated stimuli, and a learning curve. Submit every script from the livn checkout
-(`LIVN_SRC`, default `$WORK/livn`), on the branch that has
+(`LIVN_SRC`, default `$HOME/model/livn`), on the branch that has
 `benchmarks/stepping_stones`.
 
 | File | Purpose |
 |---|---|
 | `env.sh` | modules, the Python environment, `PYTHONPATH`, the livn cache; sourced by the others |
-| `setup.sbatch` | one-time setup: benchmark packages, the native library, the tests |
+| `setup.sbatch` | setup: the Python environment, the native library, the tests |
 | `calibrate.sbatch` | throughput of process x thread layouts on one node |
 | `capacity_configs.sh` | the configurations of the capacity experiments and their options |
 | `capacity_job.sbatch` | one configuration from simulation to figures; resumable |
@@ -17,16 +17,24 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
 
 ## Steps
 
-1. Environment, once: the venv from `docs/installation/tacc/sync_venv.sh`,
-   then
+1. Environment, once, and again after a pull that changes livn's
+   dependencies:
 
    ```bash
    sbatch benchmarks/stepping_stones/jobscripts/vista/setup.sbatch
    ```
 
-   It installs `distwq`, `scikit-learn`, `threadpoolctl`, `matplotlib`,
-   `h5py` and `pytest` into the venv, compiles livn's native library into
-   `$WORK/livn-cache`, and runs the benchmark's tests.
+   It makes a venv of its own at `SS_VENV` (default `$SCRATCH/venv-livn`)
+   with the interpreter of the `python3_mpi` module, or updates it if it
+   exists. Into it go livn's dependencies at the versions of `uv.lock`, and
+   `mpi4py`, `h5py`, `distwq`, `scikit-learn`, `threadpoolctl`,
+   `matplotlib` and `pytest`. livn's `pyproject.toml` has uv build `mpi4py`
+   and `h5py` from source; the script builds them with `mpicc` against the
+   Open MPI and parallel HDF5 modules. livn itself comes from the checkout,
+   through `PYTHONPATH`. The script then compiles livn's native library
+   into `$WORK/livn-cache` and runs the benchmark's tests. It refuses to
+   install into an existing venv that it did not make, so a venv of another
+   project is never changed.
 
 2. Layout, once per node type:
 
@@ -76,10 +84,11 @@ single-trial and the mean-response capacity on the same stimuli.
 
 ## Settings
 
-`env.sh` reads `LIVN_SRC`, `SS_VENV` (default `$SCRATCH/venv`), `SS_RUNS`
+`env.sh` reads `LIVN_SRC`, `SS_VENV` (default `$SCRATCH/venv-livn`), `SS_RUNS`
 (default `$SCRATCH/stepping_stones`), `SS_LAUNCH` (default `ibrun`) and
 `LIVN_CACHE_DIR`. `submit_capacity.sh` reads `SS_WORKERS_PER_NODE`,
-`SS_LIVN_THREADS`, `SS_NODES`, `SS_TIME` and `SS_SMOKE`; Slurm's own
+`SS_LIVN_THREADS`, `SS_NODES`, `SS_TIME` and `SS_SMOKE`, and
+`setup.sbatch` reads `SS_PYTHON`, the interpreter of a new venv; Slurm's own
 variables (for example `SBATCH_ACCOUNT`) apply as usual. The first rank of
 each job is the controller of the task queue; the others are workers.
 
