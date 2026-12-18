@@ -28,7 +28,7 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
    with the interpreter of the `python3_mpi` module, or updates it if it
    exists. Into it go livn's dependencies at the versions of `uv.lock`, and
    `mpi4py`, `h5py`, `distwq`, `scikit-learn`, `threadpoolctl`,
-   `matplotlib` and `pytest`. livn's `pyproject.toml` has uv build `mpi4py`
+   `matplotlib`, `pytest` and `pytest-timeout`. livn's `pyproject.toml` has uv build `mpi4py`
    and `h5py` from source; the script builds them with `mpicc` against the
    Open MPI and parallel HDF5 modules. livn itself comes from the checkout,
    through `PYTHONPATH`. The script then compiles livn's native library

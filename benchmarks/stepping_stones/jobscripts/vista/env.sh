@@ -3,6 +3,11 @@
 
 if command -v module >/dev/null 2>&1; then
     module load gcc/13.2.0 openmpi/5.0.5 phdf5/1.14.4 python3_mpi/3.11.8 cuda/12.5
+    # Nodes without a GPU have no libcuda, so Open MPI's CUDA components
+    # cannot load there; hide only those load errors (Open MPI 5 syntax).
+    if [ ! -e /dev/nvidia0 ]; then
+        export OMPI_MCA_mca_base_component_show_load_errors=^accelerator/cuda,rcache/gpusm,rcache/rgpusm,btl/smcuda
+    fi
 fi
 
 # Checkout of livn on the branch that has benchmarks/stepping_stones.

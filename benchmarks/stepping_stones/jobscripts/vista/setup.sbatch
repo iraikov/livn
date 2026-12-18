@@ -41,13 +41,16 @@ fi
 
 # livn's own dependencies at the versions of uv.lock, then the packages of
 # the benchmark. livn itself is not installed: env.sh puts the checkout on
-# PYTHONPATH.
+# PYTHONPATH. The uv cache and the environment can be on different file
+# systems, where uv copies instead of hardlinking.
+export UV_LINK_MODE=copy
 cd "$LIVN_SRC"
 requirements=$SS_VENV/livn-requirements.txt
 uv export --frozen --no-dev --no-emit-project --no-hashes --quiet \
     -o "$requirements"
 uv pip install --python "$SS_VENV/bin/python" -r "$requirements" \
-    mpi4py h5py distwq==2.0.0 threadpoolctl scikit-learn matplotlib pytest
+    mpi4py h5py distwq==2.0.0 threadpoolctl scikit-learn matplotlib \
+    pytest pytest-timeout
 
 # shellcheck disable=SC1091
 source "$SS_VENV/bin/activate"
