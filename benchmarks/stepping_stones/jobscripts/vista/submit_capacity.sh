@@ -9,17 +9,17 @@
 # The layout comes from the calibration (calibrate.sbatch):
 # SS_WORKERS_PER_NODE ranks per node (the first rank of the job is the
 # controller) with SS_LIVN_THREADS simulator threads each, on SS_NODES nodes.
-# The default, 17 ranks of 9 threads, gives 16 workers on the 144 cores of a
+# The default, 25 ranks of 6 threads, gives 24 workers on the 144 cores of a
 # gg node. On more than one node every node gets that many ranks, so the
-# nodes after the first have one worker more than fits; use 16 there.
+# nodes after the first have one worker more than fits; use 24 there.
 # Slurm's own variables apply as usual, for example SBATCH_ACCOUNT.
 
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck disable=SC1091
 source "$here/capacity_configs.sh"
-: "${SS_WORKERS_PER_NODE:=17}"
-: "${SS_LIVN_THREADS:=9}"
+: "${SS_WORKERS_PER_NODE:=25}"
+: "${SS_LIVN_THREADS:=6}"
 : "${SS_NODES:=1}"
 : "${SS_TIME:=08:00:00}"
 if [ "${SS_SMOKE:-0}" = 1 ]; then

@@ -48,11 +48,14 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
    their workers. The layouts in `SS_UNPINNED` (default `16x9`) run once
    more without pinning. Each process times 4 stimulus periods of the
    capacity protocol (500 ms before and 300 ms after the pulse) with random
-   amplitudes. A first run on a gg node (144 cores in two NUMA nodes of 72)
-   gave the most throughput at `16x9`; a simulation stops getting faster
-   beyond 9 to 18 threads, and one spread over both NUMA nodes (`1x144`) was
-   20 times slower than one on 72 cores of one node. Choose `T` so that it
-   divides the cores of a NUMA node, so no worker's block spans two.
+   amplitudes. On a gg node (144 cores in two NUMA nodes of 72), `24x6`
+   gave the most throughput, about 2.2 simulated seconds per second, with
+   `16x9` and `18x8` within 8%; fewer threads per process cost more core
+   time, not less (`144x1` gave 0.9). Unpinned, `16x9` gave a quarter of
+   its pinned throughput, and a single simulation spread over both NUMA
+   nodes (`1x144`) was 20 times slower than one on 72 cores of one node.
+   Choose `T` so that it divides the cores of a NUMA node, so no worker's
+   block spans two.
 
 3. Test run, a few minutes per configuration with tiny sizes; check the
    rank placement lines at the top of each log (every worker should have
@@ -62,12 +65,12 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
    SS_SMOKE=1 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh e470 e470-repeats
    ```
 
-4. The sweep, with the layout from step 2. The defaults, 17 ranks per node
-   and 9 threads, give 16 workers of 9 cores and the controller; another
+4. The sweep, with the layout from step 2. The defaults, 25 ranks per node
+   and 6 threads, give 24 workers of 6 cores and the controller; another
    layout `PxT` is `SS_WORKERS_PER_NODE=P+1 SS_LIVN_THREADS=T`, for example:
 
    ```bash
-   SS_WORKERS_PER_NODE=25 SS_LIVN_THREADS=6 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh
+   SS_WORKERS_PER_NODE=17 SS_LIVN_THREADS=9 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh
    ```
 
    A job that reaches its time limit is submitted again with the same
@@ -110,7 +113,7 @@ whose block does not fit stays unpinned with a warning; a block that spans
 two NUMA nodes is used, also with a warning. On more than one node, every node gets
 `SS_WORKERS_PER_NODE` ranks, so the nodes after the first have one worker
 more than the first; set `SS_WORKERS_PER_NODE` to the number of workers
-that fit (16 for `16x9`).
+that fit (24 for `24x6`).
 
 The scripts also run on a workstation for brief validation, with the
 settings pointed at local paths and `SS_LAUNCH` set to an `mpirun` command,

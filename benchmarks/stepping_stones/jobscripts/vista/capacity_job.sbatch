@@ -13,7 +13,7 @@
 # again. Submit with submit_capacity.sh.
 #
 # Environment: SS_LIVN_THREADS, simulator threads per worker rank (default
-# 9); SS_SMOKE=1 for tiny sizes; and the settings of env.sh. fit_job pins
+# 6); SS_SMOKE=1 for tiny sizes; and the settings of env.sh. fit_job pins
 # each worker rank to its own block of SS_LIVN_THREADS cores.
 
 set -euo pipefail
@@ -24,7 +24,7 @@ source "$here/env.sh"
 # shellcheck disable=SC1091
 source "$here/capacity_configs.sh"
 capacity_config "$config"
-: "${SS_LIVN_THREADS:=9}"
+: "${SS_LIVN_THREADS:=6}"
 suffix=""
 [ "${SS_SMOKE:-0}" = 1 ] && suffix="-smoke"
 root="$SS_RUNS/capacity$suffix"
