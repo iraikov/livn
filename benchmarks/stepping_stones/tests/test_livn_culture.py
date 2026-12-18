@@ -211,3 +211,33 @@ def test_calibration_layouts_parse():
     assert parse_layout("1X144") == (1, 144)
     with pytest.raises(ValueError):
         parse_layout("0x8")
+
+
+@needs_livn
+def test_calibration_runs_pinned_and_unpinned_layouts():
+    from stepping_stones.calibrate import parse_args, run_layout
+    from stepping_stones.placement import available_cores
+
+    cores = available_cores()
+    if len(cores) < 2:
+        pytest.skip("needs 2 cores")
+    args = parse_args(
+        [
+            "--stimuli",
+            "1",
+            "--history-ms",
+            "20",
+            "--response-ms",
+            "20",
+            "--warmup-ms",
+            "20",
+        ]
+    )
+    pinned = run_layout(args, 2, 1, cores)
+    unpinned = run_layout(args, 2, 1, cores, pinned=False)
+    assert pinned["layout"] == "2x1" and unpinned["layout"] == "2x1-unpinned"
+    for r in (pinned, unpinned):
+        assert r["wall_per_simulated_s"] > 0
+        assert r["throughput"] == pytest.approx(2 / r["wall_per_simulated_s"])
+    assert pinned["blocks_spanning_numa_nodes"] == 0
+    assert unpinned["blocks_spanning_numa_nodes"] is None

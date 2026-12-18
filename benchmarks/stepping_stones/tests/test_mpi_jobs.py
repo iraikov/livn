@@ -73,3 +73,23 @@ def test_parallel_jobs_resume_after_stops(run_dir):
     assert not summary["stopped"]
     if comm.rank == CONTROLLER:
         _check_against_serial(run_dir)
+
+
+def test_workers_pinned_to_disjoint_blocks():
+    import os
+
+    from stepping_stones.placement import pin_worker_cores
+
+    comm = distwq.world_comm
+    before = os.sched_getaffinity(0)
+    try:
+        block = pin_worker_cores(1, comm=comm, controller=CONTROLLER)
+        if block is not None:
+            assert os.sched_getaffinity(0) == set(block)
+        blocks = comm.allgather(block)
+    finally:
+        os.sched_setaffinity(0, before)
+    assert blocks[CONTROLLER] is None
+    workers = [b for r, b in enumerate(blocks) if r != CONTROLLER]
+    assert all(b is not None and len(b) == 1 for b in workers)
+    assert len({b[0] for b in workers}) == len(workers)

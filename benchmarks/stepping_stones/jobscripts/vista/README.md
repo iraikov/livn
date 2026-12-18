@@ -44,8 +44,15 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
 
    The result (`$SS_RUNS/calibration-gg-<job>.json`, and the log) gives the
    throughput of each layout `PxT`: `P` simulations at once with `T` threads
-   each. On an 8-core workstation one 8-thread process gave the most; the
-   Grace nodes have not been measured yet.
+   each, every one pinned to its own `T` cores, as the capacity jobs pin
+   their workers. The layouts in `SS_UNPINNED` (default `16x9`) run once
+   more without pinning. Each process times 4 stimulus periods of the
+   capacity protocol (500 ms before and 300 ms after the pulse) with random
+   amplitudes. A first run on a gg node (144 cores in two NUMA nodes of 72)
+   gave the most throughput at `16x9`; a simulation stops getting faster
+   beyond 9 to 18 threads, and one spread over both NUMA nodes (`1x144`) was
+   20 times slower than one on 72 cores of one node. Choose `T` so that it
+   divides the cores of a NUMA node, so no worker's block spans two.
 
 3. Test run, a few minutes per configuration with tiny sizes; check the
    rank placement lines at the top of each log (every worker should have
@@ -55,10 +62,12 @@ ceiling from repeated stimuli, and a learning curve. Submit every script from th
    SS_SMOKE=1 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh e470 e470-repeats
    ```
 
-4. The sweep, with the layout from step 2 (example values):
+4. The sweep, with the layout from step 2. The defaults, 17 ranks per node
+   and 9 threads, give 16 workers of 9 cores and the controller; another
+   layout `PxT` is `SS_WORKERS_PER_NODE=P+1 SS_LIVN_THREADS=T`, for example:
 
    ```bash
-   SS_WORKERS_PER_NODE=9 SS_LIVN_THREADS=16 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh
+   SS_WORKERS_PER_NODE=25 SS_LIVN_THREADS=6 benchmarks/stepping_stones/jobscripts/vista/submit_capacity.sh
    ```
 
    A job that reaches its time limit is submitted again with the same
@@ -94,7 +103,14 @@ each job is the controller of the task queue; the others are workers.
 
 Open MPI must not bind each rank to one core, since the simulation workers
 run many threads; `env.sh` turns binding off, and the rank placement lines
-show whether that worked under `ibrun`.
+show whether that worked under `ibrun`. `fit_job --pin-cores` then pins the
+workers of each node to consecutive blocks of `SS_LIVN_THREADS` cores, in
+rank order, and logs each block; the controller stays unpinned. A worker
+whose block does not fit stays unpinned with a warning; a block that spans
+two NUMA nodes is used, also with a warning. On more than one node, every node gets
+`SS_WORKERS_PER_NODE` ranks, so the nodes after the first have one worker
+more than the first; set `SS_WORKERS_PER_NODE` to the number of workers
+that fit (16 for `16x9`).
 
 The scripts also run on a workstation for brief validation, with the
 settings pointed at local paths and `SS_LAUNCH` set to an `mpirun` command,

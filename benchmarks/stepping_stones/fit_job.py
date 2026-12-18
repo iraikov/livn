@@ -26,11 +26,13 @@ import logging
 import os
 import sys
 
+import distwq
 import numpy as np
 from distwq.future import DistributedEnvironment
 
 from . import surrogates, tasks
 from .dataset import ResponseDataset, dataset_id
+from .placement import pin_worker_cores
 from .responses import assemble, sort_folds
 from .run_directory import RunDirectory, group_name
 from .stimulus import StimulusSet
@@ -89,6 +91,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         type=int,
         default=None,
         help="native simulator threads (default: LIVN_NATIVE_THREADS)",
+    )
+    culture.add_argument(
+        "--pin-cores",
+        action="store_true",
+        help="pin each worker rank to its own block of --livn-threads cores "
+        "of its node",
     )
     p.add_argument("--data-seeds", type=int, nargs="+", default=[0])
     p.add_argument("--n-train", type=int, default=600)
@@ -392,6 +400,10 @@ def run(args: argparse.Namespace) -> dict:
         # Workers rebuild cultures from their descriptions, which leave the
         # thread count to livn; set it for every rank before livn loads.
         os.environ["LIVN_NATIVE_THREADS"] = str(args.livn_threads)
+    if getattr(args, "pin_cores", False):
+        if args.livn_threads is None:
+            raise ValueError("--pin-cores needs --livn-threads")
+        pin_worker_cores(args.livn_threads, controller=distwq.controller_rank)
     run_dir = RunDirectory(args.run_dir)
     settings = settings_from_args(args)
     # Every rank checks, so a mismatch stops all ranks before distwq starts.
