@@ -16,8 +16,10 @@ fi
 : "${SS_VENV:=$SCRATCH/venv-livn}"
 # Parent directory of the run directories.
 : "${SS_RUNS:=$SCRATCH/stepping_stones}"
-# Launcher of the parallel jobs.
-: "${SS_LAUNCH:=ibrun}"
+# Launcher of the parallel jobs. Open MPI's mpirun takes the rank count
+# from Slurm. TACC's ibrun is not used: it gives every rank a fixed share
+# of the cores, which Open MPI 5 refuses together with binding turned off.
+: "${SS_LAUNCH:=mpirun --bind-to none}"
 
 if [ -f "$SS_VENV/bin/activate" ]; then
     # shellcheck disable=SC1091

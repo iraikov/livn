@@ -97,20 +97,25 @@ single-trial and the mean-response capacity on the same stimuli.
 ## Settings
 
 `env.sh` reads `LIVN_SRC`, `SS_VENV` (default `$SCRATCH/venv-livn`), `SS_RUNS`
-(default `$SCRATCH/stepping_stones`), `SS_LAUNCH` (default `ibrun`) and
-`LIVN_CACHE_DIR`. `submit_capacity.sh` reads `SS_WORKERS_PER_NODE`,
-`SS_LIVN_THREADS`, `SS_NODES`, `SS_TIME` and `SS_SMOKE`, and
-`setup.sbatch` reads `SS_PYTHON`, the interpreter of a new venv; Slurm's own
-variables (for example `SBATCH_ACCOUNT`) apply as usual. The first rank of
-each job is the controller of the task queue; the others are workers.
+(default `$SCRATCH/stepping_stones`), `SS_LAUNCH` (default
+`mpirun --bind-to none`) and `LIVN_CACHE_DIR`. `submit_capacity.sh` reads
+`SS_WORKERS_PER_NODE`, `SS_LIVN_THREADS`, `SS_NODES`, `SS_TIME` and
+`SS_SMOKE`, and `setup.sbatch` reads `SS_PYTHON`, the interpreter of a new
+venv; Slurm's own variables (for example `SBATCH_ACCOUNT`) apply as usual.
+The first rank of each job is the controller of the task queue; the others
+are workers.
 
 Open MPI must not bind each rank to one core, since the simulation workers
 run many threads; `env.sh` turns binding off, and the rank placement lines
-show whether that worked under `ibrun`. `fit_job --pin-cores` then pins the
-workers of each node to consecutive blocks of `SS_LIVN_THREADS` cores, in
-rank order, and logs each block; the controller stays unpinned. A worker
-whose block does not fit stays unpinned with a warning; a block that spans
-two NUMA nodes is used, also with a warning. On more than one node, every node gets
+show whether that worked (every rank should see all cores of its node). The
+jobs start with Open MPI's `mpirun`, not TACC's `ibrun`: `ibrun` gives every
+rank a fixed share of the cores (5 of 144 at 25 ranks), which Open MPI 5
+refuses together with binding turned off, and which would leave too few
+cores for blocks of 6. `fit_job --pin-cores` then pins the workers of each
+node to consecutive blocks of `SS_LIVN_THREADS` cores, in rank order, and
+logs each block; the controller stays unpinned. A worker whose block does
+not fit stays unpinned with a warning; a block that spans two NUMA nodes is
+used, also with a warning. On more than one node, every node gets
 `SS_WORKERS_PER_NODE` ranks, so the nodes after the first have one worker
 more than the first; set `SS_WORKERS_PER_NODE` to the number of workers
 that fit (24 for `24x6`).
